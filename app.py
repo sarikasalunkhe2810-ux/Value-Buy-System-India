@@ -1,270 +1,555 @@
-import streamlit as st
-import pandas as pd
-import numpy as np
-import yfinance as yf
 import re
-import difflib
 from datetime import datetime
 
-st.set_page_config(page_title="Value Buy System | India", page_icon="📊", layout="wide")
+import numpy as np
+import pandas as pd
+import streamlit as st
+import yfinance as yf
 
+# ============================================================
+# VALUE BUY SYSTEM — INDIA v3
+# Combined Value Recovery + Long-term Pullback + Deep Value
+# Exact/curated ticker mapping only. Fuzzy matches are NEVER used
+# for market-data downloads.
+# ============================================================
+
+st.set_page_config(page_title="Value Buy System | India v3", page_icon="📊", layout="wide")
 st.title("📊 VALUE BUY SYSTEM — INDIA")
-st.caption("Nifty 500 • Fundamental Quality • Valuation Checks • Weinstein Stage Analysis")
-
+st.caption("Nifty 500 | Fundamental Quality | Valuation Screen | Combined Value-Buy Technical Engine")
 st.info(
-    "Version 2 foundation. Upload your Screener.in export and Nifty 500 constituents file. "
-    "Market data comes from Yahoo Finance and may be delayed or unavailable for some symbols."
+    "Version 3. Your original fundamental score is retained. Technical setups are now "
+    "Value Recovery, Long-term Pullback and Deep Value. Stage Analysis is optional context only. "
+    "Ticker mapping uses exact matches and verified aliases; uncertain names are never auto-mapped."
 )
 
-# ------------------------- Helpers -------------------------
-def clean_name(value):
+# ------------------------- Configuration -------------------------
+QUALITY_THRESHOLD = 20
+ALIAS_TO_SYMBOL = {
+    # Shortened Screener.in labels -> NSE symbols. A mapping is accepted ONLY
+    # when the symbol also exists in the uploaded Nifty 500 constituents file.
+    "divi s lab": "DIVISLAB",
+    "solar industries": "SOLARINDS",
+    "billionbrains": "GROWW",
+    "siemens ener ind": "ENRIN",
+    "ge vernova t and d": "GVT&D",
+    "multi comm exc": "MCX",
+    "oracle fin serv": "OFSS",
+    "navin fluo intl": "NAVINFLUOR",
+    "anand rathi wea": "ANANDRATHI",
+    "acutaas chemical": "ACUTAAS",
+    "neuland labs": "NEULANDLAB",
+    "himadri special": "HSCL",
+    "international gemological": "IGIL",
+    "shaily engineer": "SHAILY",
+    "emmvee photovol": "EMMVEE",
+    "quality power el": "QPOWER",
+    "tips music": "TIPSMUSIC",
+    "thyrocare tech": "THYROCARE",
+    "sandur manganese": "SANDUMA",
+    "timex group": "TIMEX",
+    "kennametal india": "KENNAMET",
+    "sparc": "SPARC",
+    "borosil renew": "BORORENEW",
+    "jamna auto inds": "JAMNAAUTO",
+    "goldiam intl": "GOLDIAM",
+    "yash highvoltage": "YASHHV",
+    "marsons": "MARSONS",
+    "uniparts india": "UNIPARTS",
+    "cff fluid": "CFFFLUID",
+    "macpower cnc": "MACPOWER",
+    "menon bearings": "MENONBE",
+    "titan biotech": "TITANBIO",
+    "silver touch": "SILVERTUC",
+    "pngs reva diamo": "PNGSREVA",
+    "infobeans tech": "INFOBEAN",
+    "accent microcell": "ACCENTMIC",
+    "taal tech": "TAALTECH",
+    "emkay tools": "EMKAYTOOLS",
+    "jindal poly inve": "JPOLYINVST",
+    "arrow greentech": "ARROWGREEN",
+    "sahana systems": "SAHANA",
+}
+
+# ------------------------- General helpers -------------------------
+def normalize_name(value):
     if pd.isna(value):
         return ""
-    value = str(value).lower().replace("&", " and ")
-    value = re.sub(r"[^a-z0-9]+", " ", value)
-    value = re.sub(r"\b(ltd|limited|industries|industry|company|co|corporation|corp)\b", " ", value)
-    return " ".join(value.split())
+    text = str(value).lower().replace("&", " and ")
+    text = re.sub(r"[^a-z0-9]+", " ", text)
+    stop_words = {
+        "ltd", "limited", "the", "company", "co", "corporation",
+        "corp", "private", "pvt", "inc", "incorporated"
+    }
+    return " ".join(word for word in text.split() if word not in stop_words)
 
-def find_col(df, candidates):
-    normalized = {re.sub(r"[^a-z0-9]", "", str(c).lower()): c for c in df.columns}
+
+def normalized_column_name(value):
+    return re.sub(r"[^a-z0-9]", "", str(value).lower())
+
+
+def find_column(df, candidates):
+    lookup = {normalized_column_name(col): col for col in df.columns}
     for candidate in candidates:
-        key = re.sub(r"[^a-z0-9]", "", candidate.lower())
-        if key in normalized:
-            return normalized[key]
-    for candidate in candidates:
-        key = re.sub(r"[^a-z0-9]", "", candidate.lower())
-        for normalized_key, original in normalized.items():
-            if key and (key in normalized_key or normalized_key in key):
-                return original
+        key = normalized_column_name(candidate)
+        if key in lookup:
+            return lookup[key]
     return None
 
-def numeric_series(df, candidates):
-    col = find_col(df, candidates)
-    if col is None:
-        return pd.Series(np.nan, index=df.index), None
-    return pd.to_numeric(
-        df[col].astype(str).str.replace(",", "", regex=False).str.replace("%", "", regex=False).str.strip(),
-        errors="coerce"
-    ), col
 
-def make_mapping(screener_df, nifty_df):
-    company_col = find_col(screener_df, ["Company", "Name", "Company Name"])
-    nifty_name_col = find_col(nifty_df, ["Company Name", "Company", "Name"])
-    symbol_col = find_col(nifty_df, ["Symbol", "Ticker", "Yahoo Ticker"])
+def read_csv_safely(uploaded_file):
+    uploaded_file.seek(0)
+    try:
+        frame = pd.read_csv(uploaded_file)
+    except UnicodeDecodeError:
+        uploaded_file.seek(0)
+        frame = pd.read_csv(uploaded_file, encoding="latin-1")
+    frame.columns = [str(col).strip() for col in frame.columns]
+    return frame
+
+
+def build_mapping(screener_df, nifty_df):
+    company_col = find_column(screener_df, ["Company", "Company Name", "Name"])
+    nifty_company_col = find_column(nifty_df, ["Company Name", "Company", "Name"])
+    symbol_col = find_column(nifty_df, ["Symbol", "Ticker", "NSE Symbol"])
+
     if company_col is None:
-        raise ValueError("Could not find a Company/Name column in the Screener.in CSV.")
-    if nifty_name_col is None or symbol_col is None:
+        raise ValueError("Screener CSV must contain a Company column.")
+    if nifty_company_col is None or symbol_col is None:
         raise ValueError("Nifty 500 CSV must contain Company Name and Symbol columns.")
 
-    nifty = nifty_df[[nifty_name_col, symbol_col]].copy()
-    nifty["__clean"] = nifty[nifty_name_col].map(clean_name)
-    nifty["__ticker"] = nifty[symbol_col].astype(str).str.strip().str.upper()
-    nifty = nifty[nifty["__ticker"].ne("") & nifty["__ticker"].ne("NAN")]
+    nifty = nifty_df[[nifty_company_col, symbol_col]].copy()
+    nifty[nifty_company_col] = nifty[nifty_company_col].astype(str).str.strip()
+    nifty[symbol_col] = nifty[symbol_col].astype(str).str.strip().str.upper()
+    nifty = nifty[
+        nifty[nifty_company_col].ne("")
+        & nifty[nifty_company_col].str.lower().ne("nan")
+        & nifty[symbol_col].ne("")
+        & nifty[symbol_col].str.lower().ne("nan")
+    ].copy()
+    nifty["__key"] = nifty[nifty_company_col].map(normalize_name)
+
+    exact_lookup = {}
+    symbol_lookup = {}
+    for _, item in nifty.iterrows():
+        exact_lookup.setdefault(item["__key"], item)
+        symbol_lookup.setdefault(item[symbol_col], item[nifty_company_col])
+
+    alias_lookup = {normalize_name(name): symbol for name, symbol in ALIAS_TO_SYMBOL.items()}
     rows = []
     for company in screener_df[company_col].fillna("").astype(str):
-        key = clean_name(company)
-        exact = nifty[nifty["__clean"].eq(key)]
-        if len(exact):
-            chosen = exact.iloc[0]
-            ticker = chosen["__ticker"] + ".NS"
-            confidence = "Exact"
-            matched_name = str(chosen[nifty_name_col])
-        else:
-            choices = nifty["__clean"].tolist()
-            close = difflib.get_close_matches(key, choices, n=1, cutoff=0.72) if key else []
-            if close:
-                chosen = nifty[nifty["__clean"].eq(close[0])].iloc[0]
-                ticker = chosen["__ticker"] + ".NS"
-                confidence = "Review"
-                matched_name = str(chosen[nifty_name_col])
+        key = normalize_name(company)
+        matched_name = ""
+        ticker = ""
+        status = "No safe match"
+
+        exact = exact_lookup.get(key)
+        if key and exact is not None:
+            matched_name = str(exact[nifty_company_col])
+            ticker = f"{str(exact[symbol_col]).upper()}.NS"
+            status = "Exact"
+        elif key in alias_lookup:
+            alias_symbol = alias_lookup[key]
+            # The alias is accepted only if the symbol is in this uploaded Nifty file.
+            if alias_symbol in symbol_lookup:
+                matched_name = str(symbol_lookup[alias_symbol])
+                ticker = f"{alias_symbol}.NS"
+                status = "Verified alias"
             else:
-                ticker = ""
-                confidence = "Not matched"
-                matched_name = ""
+                status = "Alias not present in Nifty file"
+
         rows.append({
             "Company": company,
             "Nifty 500 Match": matched_name,
             "Yahoo Ticker": ticker,
-            "Mapping Status": confidence
+            "Mapping Status": status,
+            "Auto Yahoo Ticker": ticker,
         })
+
     return pd.DataFrame(rows), company_col
 
-def extract_history(downloaded, ticker):
-    if downloaded is None or downloaded.empty:
-        return pd.DataFrame()
-    try:
-        if isinstance(downloaded.columns, pd.MultiIndex):
-            if ticker in downloaded.columns.get_level_values(-1):
-                hist = downloaded.xs(ticker, axis=1, level=-1)
-            elif ticker in downloaded.columns.get_level_values(0):
-                hist = downloaded[ticker]
-            else:
-                return pd.DataFrame()
-        else:
-            hist = downloaded
-        hist = hist.copy()
-        hist = hist.loc[:, ~hist.columns.duplicated()]
-        if "Close" not in hist.columns:
-            return pd.DataFrame()
-        return hist.dropna(subset=["Close"])
-    except Exception:
-        return pd.DataFrame()
 
-def stage_metrics(hist):
-    if hist.empty or "Close" not in hist:
-        return {}
-    close = hist["Close"].dropna()
-    if len(close) < 210:
-        return {"Stage": "Insufficient data", "Latest Price": close.iloc[-1] if len(close) else np.nan}
-    weekly = close.resample("W-FRI").last().dropna()
-    if len(weekly) < 35:
-        return {"Stage": "Insufficient data", "Latest Price": close.iloc[-1]}
-    sma30 = weekly.rolling(30).mean()
-    current_sma = sma30.iloc[-1]
-    prior_sma = sma30.iloc[-5] if len(sma30) >= 5 else np.nan
-    price = close.iloc[-1]
-    if pd.isna(current_sma) or pd.isna(prior_sma):
-        stage = "Insufficient data"
-    elif price > current_sma and current_sma > prior_sma:
-        stage = "Stage 2"
-    elif price < current_sma and current_sma < prior_sma:
-        stage = "Stage 4"
-    elif price < current_sma and current_sma >= prior_sma:
-        stage = "Stage 1"
-    else:
-        stage = "Stage 3"
-    daily50 = close.rolling(50).mean().iloc[-1]
-    daily200 = close.rolling(200).mean().iloc[-1]
-    high52 = close.tail(252).max()
-    low52 = close.tail(252).min()
-    return {
-        "Stage": stage,
-        "Latest Price": price,
-        "50 DMA": daily50,
-        "200 DMA": daily200,
-        "52W High": high52,
-        "52W Low": low52,
-        "30W SMA": current_sma,
-    }
+def numeric_series(df, candidates):
+    col = find_column(df, candidates)
+    if col is None:
+        return pd.Series(np.nan, index=df.index, dtype=float), None
+    values = (
+        df[col].astype(str)
+        .str.replace(",", "", regex=False)
+        .str.replace("%", "", regex=False)
+        .str.strip()
+    )
+    return pd.to_numeric(values, errors="coerce"), col
 
-def score_fundamentals(df):
+
+def fundamental_quality(df):
     roce, roce_col = numeric_series(df, ["ROCE"])
     roe, roe_col = numeric_series(df, ["ROE"])
     profit, profit_col = numeric_series(df, ["Profit growth", "Profit Growth"])
     sales, sales_col = numeric_series(df, ["Sales growth", "Sales Growth"])
     debt, debt_col = numeric_series(df, ["Debt / Eq", "Debt Eq", "Debt to Equity"])
     promoter, promoter_col = numeric_series(df, ["Prom. Hold.", "Promoter Holding", "Promoter"])
+
+    metrics = [roce, roe, profit, sales, debt, promoter]
+    pass_conditions = [
+        roce >= 15,
+        roe >= 15,
+        profit >= 10,
+        sales >= 10,
+        debt <= 0.5,
+        promoter >= 40,
+    ]
     score = pd.Series(0, index=df.index, dtype=int)
-    score += (roce >= 15).fillna(False).astype(int) * 5
-    score += (roe >= 15).fillna(False).astype(int) * 5
-    score += (profit >= 10).fillna(False).astype(int) * 5
-    score += (sales >= 10).fillna(False).astype(int) * 5
-    score += (debt <= 0.5).fillna(False).astype(int) * 5
-    score += (promoter >= 40).fillna(False).astype(int) * 5
-    return score, {
-        "ROCE": roce, "ROE": roe, "Profit Growth": profit, "Sales Growth": sales,
-        "Debt / Eq": debt, "Promoter Holding": promoter
-    }, [x for x in [roce_col, roe_col, profit_col, sales_col, debt_col, promoter_col] if x]
+    coverage = pd.Series(0, index=df.index, dtype=int)
+    for values, passed in zip(metrics, pass_conditions):
+        known = values.notna()
+        coverage += known.astype(int) * 5
+        score += (known & passed.fillna(False)).astype(int) * 5
 
-# ------------------------- Inputs -------------------------
+    detected = [col for col in [roce_col, roe_col, profit_col, sales_col, debt_col, promoter_col] if col]
+    return score, coverage, detected
+
+# ------------------------- Technical indicators -------------------------
+def calculate_rsi(series, length=14):
+    series = pd.to_numeric(series, errors="coerce").dropna()
+    if len(series) < length + 1:
+        return pd.Series(dtype=float)
+    delta = series.diff()
+    gain = delta.clip(lower=0)
+    loss = -delta.clip(upper=0)
+    avg_gain = gain.ewm(alpha=1 / length, min_periods=length, adjust=False).mean()
+    avg_loss = loss.ewm(alpha=1 / length, min_periods=length, adjust=False).mean()
+    rs = avg_gain / avg_loss.replace(0, np.nan)
+    rsi = 100 - (100 / (1 + rs))
+    rsi = rsi.mask((avg_loss == 0) & (avg_gain > 0), 100)
+    rsi = rsi.mask((avg_loss == 0) & (avg_gain == 0), 50)
+    return rsi
+
+
+def extract_history(downloaded, ticker):
+    if downloaded is None or downloaded.empty:
+        return pd.DataFrame()
+    try:
+        if isinstance(downloaded.columns, pd.MultiIndex):
+            levels = [downloaded.columns.get_level_values(i) for i in range(downloaded.columns.nlevels)]
+            found = False
+            hist = pd.DataFrame()
+            for level_no, level_values in enumerate(levels):
+                if ticker in level_values:
+                    hist = downloaded.xs(ticker, axis=1, level=level_no, drop_level=True)
+                    found = True
+                    break
+            if not found:
+                return pd.DataFrame()
+        else:
+            hist = downloaded.copy()
+        hist = hist.copy()
+        hist.columns = [str(col) for col in hist.columns]
+        hist = hist.loc[:, ~pd.Index(hist.columns).duplicated()]
+        if "Close" not in hist.columns:
+            return pd.DataFrame()
+        return hist.dropna(subset=["Close"]).sort_index()
+    except Exception:
+        return pd.DataFrame()
+
+
+def technical_metrics(hist, monthly_rsi_low, monthly_rsi_high, weekly_rsi_value):
+    if hist.empty or "Close" not in hist.columns:
+        return {"Data Status": "No Yahoo data"}
+
+    close = pd.to_numeric(hist["Close"], errors="coerce").dropna()
+    if close.empty:
+        return {"Data Status": "No closing prices"}
+
+    result = {"Data Status": "OK", "Latest Price": float(close.iloc[-1])}
+    result["20 DMA"] = float(close.rolling(20).mean().iloc[-1]) if len(close) >= 20 else np.nan
+    result["50 DMA"] = float(close.rolling(50).mean().iloc[-1]) if len(close) >= 50 else np.nan
+    result["200 DMA"] = float(close.rolling(200).mean().iloc[-1]) if len(close) >= 200 else np.nan
+    result["52W High"] = float(close.tail(252).max()) if len(close) >= 20 else np.nan
+    result["52W Low"] = float(close.tail(252).min()) if len(close) >= 20 else np.nan
+    result["1D Change (%)"] = float((close.iloc[-1] / close.iloc[-2] - 1) * 100) if len(close) > 1 else np.nan
+
+    # Weekly OHLC for RSI and confirmation.
+    ohlc_cols = [c for c in ["Open", "High", "Low", "Close", "Volume"] if c in hist.columns]
+    weekly_aggregation = {"Close": "last"}
+    if "Open" in ohlc_cols:
+        weekly_aggregation["Open"] = "first"
+    if "High" in ohlc_cols:
+        weekly_aggregation["High"] = "max"
+    if "Low" in ohlc_cols:
+        weekly_aggregation["Low"] = "min"
+    if "Volume" in ohlc_cols:
+        weekly_aggregation["Volume"] = "sum"
+    weekly = hist[ohlc_cols].resample("W-FRI").agg(weekly_aggregation).dropna(subset=["Close"])
+    weekly_close = weekly["Close"].dropna()
+    weekly_rsi_series = calculate_rsi(weekly_close, 14)
+    current_wrsi = float(weekly_rsi_series.iloc[-1]) if len(weekly_rsi_series) >= 2 else np.nan
+    previous_wrsi = float(weekly_rsi_series.iloc[-2]) if len(weekly_rsi_series) >= 2 else np.nan
+    weekly_rising = bool(pd.notna(current_wrsi) and pd.notna(previous_wrsi) and current_wrsi > previous_wrsi)
+
+    bullish_week = False
+    breakout_week = False
+    if len(weekly) >= 2 and "Open" in weekly.columns and "High" in weekly.columns:
+        latest_week = weekly.iloc[-1]
+        previous_week = weekly.iloc[-2]
+        bullish_week = bool(
+            pd.notna(latest_week.get("Open"))
+            and latest_week["Close"] > latest_week["Open"]
+            and latest_week["Close"] > previous_week["Close"]
+        )
+        breakout_week = bool(latest_week["Close"] > previous_week["High"])
+
+    # Month-end close series; RSI is calculated on monthly closes, not daily RSI.
+    monthly_close = close.resample("ME").last().dropna()
+    monthly_rsi_series = calculate_rsi(monthly_close, 14)
+    current_mrsi = float(monthly_rsi_series.iloc[-1]) if len(monthly_rsi_series) >= 1 else np.nan
+
+    result["Weekly RSI (14)"] = current_wrsi
+    result["Previous Weekly RSI"] = previous_wrsi
+    result["Weekly RSI Rising"] = weekly_rising
+    result["Monthly RSI (14)"] = current_mrsi
+    result["Bullish Weekly Candle"] = bullish_week
+    result["Weekly Reversal Breakout"] = breakout_week
+
+    ma20 = result["20 DMA"]
+    ma50 = result["50 DMA"]
+    ma200 = result["200 DMA"]
+    price = result["Latest Price"]
+    ma20_prior = float(close.rolling(20).mean().iloc[-2]) if len(close) >= 21 else np.nan
+
+    if all(pd.notna(x) for x in [ma20, ma50, ma200]):
+        if ma20 > ma50 > ma200:
+            alignment = "Bullish (20 > 50 > 200)"
+        elif ma200 > ma50 > ma20:
+            alignment = "Bearish (200 > 50 > 20)"
+        else:
+            alignment = "Mixed"
+    else:
+        alignment = "Insufficient MA history"
+    result["MA Alignment"] = alignment
+
+    # A. Value Recovery: monthly RSI near 40; weekly RSI > 48 and rising;
+    # bullish weekly candle; price recovering towards the 50-DMA / 20-DMA.
+    ma_recovery = False
+    if pd.notna(ma50):
+        near_50 = price >= ma50 * 0.95
+        rising_20 = pd.notna(ma20) and pd.notna(ma20_prior) and ma20 > ma20_prior and price > ma20
+        ma_recovery = bool(near_50 or rising_20)
+    value_recovery = bool(
+        pd.notna(current_mrsi)
+        and monthly_rsi_low <= current_mrsi <= monthly_rsi_high
+        and pd.notna(current_wrsi)
+        and current_wrsi > weekly_rsi_value
+        and weekly_rising
+        and bullish_week
+        and ma_recovery
+    )
+
+    # B. Long-term Pullback: bullish MA alignment and price near 50-DMA or
+    # in a controlled zone around 200-DMA; weekly RSI should be stabilising.
+    near_50 = bool(pd.notna(ma50) and abs(price / ma50 - 1) <= 0.03)
+    near_200 = bool(pd.notna(ma200) and ma200 * 0.97 <= price <= ma200 * 1.08)
+    weekly_stable = bool(
+        pd.notna(current_wrsi)
+        and pd.notna(previous_wrsi)
+        and current_wrsi >= previous_wrsi - 2
+    )
+    long_term_pullback = bool(
+        alignment == "Bullish (20 > 50 > 200)"
+        and (near_50 or near_200)
+        and weekly_stable
+    )
+
+    # C. Deep Value: bearish MA stack is allowed only with a confirmed weekly
+    # reversal. RSI alone is not a buy signal.
+    deep_value = bool(
+        alignment == "Bearish (200 > 50 > 20)"
+        and pd.notna(current_mrsi)
+        and monthly_rsi_low <= current_mrsi <= monthly_rsi_high
+        and pd.notna(current_wrsi)
+        and current_wrsi > 45
+        and weekly_rising
+        and bullish_week
+        and breakout_week
+    )
+
+    setups = []
+    if value_recovery:
+        setups.append("Value Recovery")
+    if long_term_pullback:
+        setups.append("Long-term Pullback")
+    if deep_value:
+        setups.append("Deep Value (higher risk)")
+    result["Strategy Setups"] = ", ".join(setups) if setups else "No technical setup"
+    result["Technical Setup Found"] = bool(setups)
+
+    # Optional 30-week stage context; it does not decide any v3 setup.
+    if len(weekly_close) >= 35:
+        sma30w = weekly_close.rolling(30).mean()
+        now_sma = sma30w.iloc[-1]
+        earlier_sma = sma30w.iloc[-5]
+        if pd.notna(now_sma) and pd.notna(earlier_sma):
+            if weekly_close.iloc[-1] > now_sma and now_sma > earlier_sma:
+                stage_context = "Stage 2"
+            elif weekly_close.iloc[-1] < now_sma and now_sma < earlier_sma:
+                stage_context = "Stage 4"
+            elif weekly_close.iloc[-1] < now_sma and now_sma >= earlier_sma:
+                stage_context = "Stage 1"
+            else:
+                stage_context = "Stage 3"
+        else:
+            stage_context = "Insufficient data"
+    else:
+        stage_context = "Insufficient data"
+    result["Optional Stage Context"] = stage_context
+    return result
+
+
+def download_prices(tickers):
+    return yf.download(
+        tickers=tickers,
+        period="3y",
+        interval="1d",
+        auto_adjust=True,
+        group_by="ticker",
+        threads=True,
+        progress=False,
+        timeout=30,
+    )
+
+# ------------------------- User controls -------------------------
 st.sidebar.header("System Settings")
-sip_budget = st.sidebar.number_input("Monthly direct-stock SIP budget (₹)", min_value=0, value=10000, step=500)
-st.sidebar.caption("This is the dashboard's planning budget, not an instruction to invest.")
+sip_budget = st.sidebar.number_input(
+    "Monthly direct-stock SIP budget (₹)", min_value=0, value=10000, step=500
+)
+st.sidebar.caption("Planning budget only. The dashboard does not force an investment.")
+st.sidebar.subheader("Technical thresholds")
+monthly_rsi_low = st.sidebar.number_input("Monthly RSI lower bound", min_value=1.0, max_value=99.0, value=38.0, step=1.0)
+monthly_rsi_high = st.sidebar.number_input("Monthly RSI upper bound", min_value=1.0, max_value=99.0, value=42.0, step=1.0)
+weekly_rsi_min = st.sidebar.number_input("Weekly RSI minimum — Value Recovery", min_value=1.0, max_value=99.0, value=48.0, step=1.0)
 
-screener_file = st.file_uploader("1. Upload Screener.in CSV", type=["csv"], key="screener")
-nifty_file = st.file_uploader("2. Upload Nifty 500 constituents CSV", type=["csv"], key="nifty")
+screener_file = st.file_uploader("1. Upload Screener.in CSV", type=["csv"], key="v3_screener")
+nifty_file = st.file_uploader("2. Upload Nifty 500 constituents CSV", type=["csv"], key="v3_nifty")
 
-if not screener_file or not nifty_file:
+if monthly_rsi_low >= monthly_rsi_high:
+    st.error("Monthly RSI lower bound must be smaller than the upper bound.")
+    st.stop()
+
+if screener_file is None or nifty_file is None:
     st.markdown("### Start here")
-    st.write("Upload both CSV files to begin. The Screener.in file should contain company fundamentals; the Nifty 500 file should contain `Company Name` and `Symbol` columns.")
+    st.write("Upload your Screener.in export and the Nifty 500 constituents CSV. The app will map only exact or verified company matches.")
     st.stop()
 
+# ------------------------- Load files and map tickers -------------------------
 try:
-    screener = pd.read_csv(screener_file)
-    nifty = pd.read_csv(nifty_file)
-    screener.columns = [str(c).strip() for c in screener.columns]
-    nifty.columns = [str(c).strip() for c in nifty.columns]
-    screener = screener.dropna(how="all")
-    if "Company" in screener.columns:
-        screener = screener[screener["Company"].astype(str).str.strip().str.lower().ne("company")]
-    screener = screener.reset_index(drop=True)
-    mapping, company_col = make_mapping(screener, nifty)
+    screener = read_csv_safely(screener_file).dropna(how="all").reset_index(drop=True)
+    nifty = read_csv_safely(nifty_file).dropna(how="all").reset_index(drop=True)
+    company_col = find_column(screener, ["Company", "Company Name", "Name"])
+    if company_col is None:
+        raise ValueError("Could not find the Company column in your Screener CSV.")
+    screener = screener[screener[company_col].astype(str).str.strip().str.lower().ne("company")].reset_index(drop=True)
+    mapping, company_col = build_mapping(screener, nifty)
 except Exception as exc:
-    st.error(f"CSV reading or mapping error: {exc}")
+    st.error(f"CSV reading / ticker mapping error: {exc}")
     st.stop()
 
-st.success(f"Loaded {len(screener)} Screener.in rows.")
-st.subheader("Ticker mapping — review before downloading market data")
-st.caption("Exact matches are mapped automatically. Fuzzy suggestions are marked Review. Correct any ticker manually; leave a ticker blank if unsure.")
+st.success(f"Loaded {len(screener)} Screener.in rows and {len(nifty)} Nifty 500 rows.")
+st.subheader("1. Ticker mapping — safe matches only")
+st.caption(
+    "Exact and verified-alias matches are prefilled. Uncertain names stay blank. "
+    "You may enter a ticker manually only after checking that it belongs to the same company."
+)
+show_mapping = mapping[["Company", "Nifty 500 Match", "Yahoo Ticker", "Mapping Status"]].copy()
 edited_mapping = st.data_editor(
-    mapping,
+    show_mapping,
     use_container_width=True,
     hide_index=True,
     column_config={
+        "Company": st.column_config.TextColumn(disabled=True),
+        "Nifty 500 Match": st.column_config.TextColumn(disabled=True),
         "Yahoo Ticker": st.column_config.TextColumn("Yahoo Ticker (editable)"),
-        "Mapping Status": st.column_config.TextColumn("Mapping Status", disabled=True),
-        "Nifty 500 Match": st.column_config.TextColumn("Nifty 500 Match", disabled=True),
-        "Company": st.column_config.TextColumn("Company", disabled=True),
+        "Mapping Status": st.column_config.TextColumn(disabled=True),
     },
     disabled=["Company", "Nifty 500 Match", "Mapping Status"],
-    key="mapping_editor"
+    key="v3_mapping_editor",
 )
-tickers = [str(x).strip().upper() for x in edited_mapping["Yahoo Ticker"].tolist() if str(x).strip() and str(x).strip().lower() != "nan"]
-st.write(f"Tickers ready: **{len(tickers)}** of **{len(screener)}** rows")
 
-if st.button("Fetch market data and build dashboard", type="primary", disabled=(len(tickers) == 0)):
-    with st.spinner("Downloading Yahoo Finance history. This may take a minute..."):
+# Detect manual changes to the proposed ticker. These are user-entered overrides.
+manual_tickers = []
+for idx, value in enumerate(edited_mapping["Yahoo Ticker"].tolist()):
+    ticker = str(value).strip().upper()
+    if ticker and ticker.lower() != "nan":
+        if not ticker.endswith(".NS") and not ticker.startswith("^"):
+            ticker = ticker + ".NS"
+        manual_tickers.append(ticker)
+
+mapped_count = len(manual_tickers)
+exact_count = int((mapping["Mapping Status"] == "Exact").sum())
+alias_count = int((mapping["Mapping Status"] == "Verified alias").sum())
+not_mapped_count = int(mapping["Yahoo Ticker"].eq("").sum())
+c1, c2, c3, c4 = st.columns(4)
+c1.metric("Screener companies", len(screener))
+c2.metric("Exact matches", exact_count)
+c3.metric("Verified aliases", alias_count)
+c4.metric("Still unmatched", not_mapped_count)
+st.caption(f"Tickers selected for download: {mapped_count}. Manually entered tickers are the user's responsibility to verify.")
+
+# ------------------------- Run screening -------------------------
+if st.button("Fetch market data and run VALUE BUY SYSTEM v3", type="primary", disabled=(mapped_count == 0)):
+    with st.spinner("Downloading up to 3 years of daily price history from Yahoo Finance..."):
         try:
-            downloaded = yf.download(
-                tickers=list(dict.fromkeys(tickers)),
-                period="2y",
-                interval="1d",
-                auto_adjust=True,
-                group_by="ticker",
-                threads=True,
-                progress=False,
-                timeout=30
-            )
+            unique_tickers = list(dict.fromkeys(manual_tickers))
+            downloaded = download_prices(unique_tickers)
         except Exception as exc:
             st.error(f"Yahoo Finance download failed: {exc}")
             st.stop()
 
-        benchmark = yf.download("^NSEI", period="1y", interval="1d", auto_adjust=True, progress=False, threads=False)
-        benchmark_close = benchmark["Close"].dropna() if not benchmark.empty and "Close" in benchmark else pd.Series(dtype=float)
+        try:
+            benchmark_data = yf.download(
+                tickers="^NSEI", period="3y", interval="1d", auto_adjust=True,
+                progress=False, threads=False, timeout=30
+            )
+            if isinstance(benchmark_data.columns, pd.MultiIndex):
+                benchmark_hist = benchmark_data.xs("^NSEI", axis=1, level=-1) if "^NSEI" in benchmark_data.columns.get_level_values(-1) else benchmark_data
+            else:
+                benchmark_hist = benchmark_data
+            benchmark_close = benchmark_hist["Close"].dropna() if not benchmark_hist.empty and "Close" in benchmark_hist else pd.Series(dtype=float)
+        except Exception:
+            benchmark_close = pd.Series(dtype=float)
+
         market_rows = []
-        ticker_lookup = dict(zip(edited_mapping["Company"], edited_mapping["Yahoo Ticker"]))
-        for _, row in screener.iterrows():
-            company = str(row[company_col])
-            ticker = str(ticker_lookup.get(company, "")).strip().upper()
+        for idx, ticker in enumerate(edited_mapping["Yahoo Ticker"].tolist()):
+            ticker = str(ticker).strip().upper()
             if not ticker or ticker.lower() == "nan":
-                market_rows.append({"Company": company, "Yahoo Ticker": "", "Data Status": "No ticker"})
+                market_rows.append({"Yahoo Ticker": "", "Data Status": "No safe ticker mapping"})
                 continue
+            if not ticker.endswith(".NS") and not ticker.startswith("^"):
+                ticker += ".NS"
             hist = extract_history(downloaded, ticker)
-            metrics = stage_metrics(hist)
             if hist.empty:
-                market_rows.append({"Company": company, "Yahoo Ticker": ticker, "Data Status": "No Yahoo data"})
+                market_rows.append({"Yahoo Ticker": ticker, "Data Status": "No Yahoo data — verify ticker"})
                 continue
+
+            metrics = technical_metrics(hist, monthly_rsi_low, monthly_rsi_high, weekly_rsi_min)
             close = hist["Close"].dropna()
             six_month_rs = np.nan
             if len(close) >= 126 and len(benchmark_close) >= 126:
                 stock_return = close.iloc[-1] / close.iloc[-126] - 1
                 market_return = benchmark_close.iloc[-1] / benchmark_close.iloc[-126] - 1
-                six_month_rs = (stock_return - market_return) * 100
-            market_rows.append({
-                "Company": company,
-                "Yahoo Ticker": ticker,
-                "Data Status": "OK",
-                **metrics,
-                "6M RS vs Nifty (%)": six_month_rs,
-                "1D Change (%)": (close.iloc[-1] / close.iloc[-2] - 1) * 100 if len(close) > 1 else np.nan
-            })
+                six_month_rs = float((stock_return - market_return) * 100)
+            metrics["6M RS vs Nifty (%)"] = six_month_rs
+            metrics["Yahoo Ticker"] = ticker
+            market_rows.append(metrics)
 
     market = pd.DataFrame(market_rows)
-    result = screener.copy()
-    result["Company"] = result[company_col].astype(str)
-    result = result.merge(market, on="Company", how="left", suffixes=("", "_market"))
-    quality, quality_inputs, detected_cols = score_fundamentals(result)
-    result["Quality Score / 30"] = quality
+    result = screener.reset_index(drop=True).copy()
+    # Use positional alignment so duplicate company labels cannot cross-link tickers.
+    for col in market.columns:
+        result[col] = market[col].values
+
+    quality_score, quality_coverage, detected_cols = fundamental_quality(result)
+    result["Quality Score / 30"] = quality_score
+    result["Quality Data Coverage / 30"] = quality_coverage
+    result["Fundamental Data Complete"] = quality_coverage.eq(30)
 
     peg, peg_col = numeric_series(result, ["PEG"])
     pe, pe_col = numeric_series(result, ["P/E", "PE"])
@@ -272,78 +557,112 @@ if st.button("Fetch market data and build dashboard", type="primary", disabled=(
     result["P/E"] = pe
     result["Valuation Check"] = np.select(
         [peg.notna() & (peg > 0) & (peg <= 1.5), peg.notna() & (peg > 1.5), peg.notna() & (peg <= 0)],
-        ["PEG ≤ 1.5 (screen only)", "PEG above 1.5", "PEG invalid / negative"],
-        default="PEG unavailable"
+        ["PEG ≤ 1.5 (screen only)", "PEG above 1.5 — review", "PEG invalid / negative"],
+        default="PEG unavailable — review",
     )
+    result["PEG Screen Passed"] = peg.notna() & (peg > 0) & (peg <= 1.5)
 
-    def classification(row):
+    def category(row):
         if row.get("Data Status") != "OK":
             return "Insufficient market data"
-        if row.get("Stage") == "Stage 4":
-            return "Avoid / Stage 4"
-        if row.get("Quality Score / 30", 0) >= 20 and row.get("Stage") == "Stage 2" and row.get("PEG", np.nan) > 0 and row.get("PEG", np.nan) <= 1.5:
-            return "Research candidate"
-        if row.get("Quality Score / 30", 0) >= 20 and row.get("Stage") in ["Stage 1", "Stage 2", "Stage 3"]:
-            return "Watchlist"
-        return "Needs review"
-    result["System Category"] = result.apply(classification, axis=1)
+        if not bool(row.get("Technical Setup Found", False)):
+            return "Watchlist — no technical setup"
+        if row.get("Quality Score / 30", 0) < QUALITY_THRESHOLD:
+            return "Setup found — quality score below 20"
+        if not bool(row.get("Fundamental Data Complete", False)):
+            return "Setup found — fundamental data incomplete"
+        if not bool(row.get("PEG Screen Passed", False)):
+            return "Setup found — valuation review"
+        return "Research candidate — manual review"
 
-    st.session_state["vbs_result"] = result
-    st.session_state["vbs_sip"] = sip_budget
-    st.session_state["vbs_detected_cols"] = detected_cols
+    result["System Category"] = result.apply(category, axis=1)
+    st.session_state["vbs_v3_result"] = result
+    st.session_state["vbs_v3_sip"] = int(sip_budget)
+    st.session_state["vbs_v3_detected_cols"] = detected_cols
+    st.session_state["vbs_v3_peg_col"] = peg_col
+    st.session_state["vbs_v3_pe_col"] = pe_col
 
-if "vbs_result" in st.session_state:
-    result = st.session_state["vbs_result"].copy()
+# ------------------------- Results -------------------------
+if "vbs_v3_result" in st.session_state:
+    result = st.session_state["vbs_v3_result"].copy()
     st.divider()
-    st.subheader("Dashboard summary")
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Companies", len(result))
-    c2.metric("Research candidates", int((result["System Category"] == "Research candidate").sum()))
-    c3.metric("Stage 2", int((result.get("Stage", pd.Series(dtype=str)) == "Stage 2").sum()))
-    c4.metric("Stage 4", int((result.get("Stage", pd.Series(dtype=str)) == "Stage 4").sum()))
+    st.subheader("2. VALUE BUY SYSTEM v3 — dashboard summary")
+    total = len(result)
+    recovery_count = int(result["Strategy Setups"].astype(str).str.contains("Value Recovery", regex=False).sum())
+    pullback_count = int(result["Strategy Setups"].astype(str).str.contains("Long-term Pullback", regex=False).sum())
+    deep_count = int(result["Strategy Setups"].astype(str).str.contains("Deep Value", regex=False).sum())
+    candidate_count = int((result["System Category"] == "Research candidate — manual review").sum())
+    m1, m2, m3, m4, m5 = st.columns(5)
+    m1.metric("Companies analysed", total)
+    m2.metric("Value Recovery", recovery_count)
+    m3.metric("Long-term Pullback", pullback_count)
+    m4.metric("Deep Value", deep_count)
+    m5.metric("Research candidates", candidate_count)
 
-    st.subheader("Screening results")
-    preferred = [
-        "Company", "Yahoo Ticker", "Latest Price", "1D Change (%)", "Quality Score / 30",
-        "PEG", "P/E", "Valuation Check", "Stage", "50 DMA", "200 DMA",
-        "52W High", "52W Low", "6M RS vs Nifty (%)", "System Category", "Data Status"
+    st.subheader("3. Screening results")
+    preferred_columns = [
+        "Company", "Yahoo Ticker", "Latest Price", "1D Change (%)",
+        "Quality Score / 30", "Quality Data Coverage / 30", "PEG", "P/E", "Valuation Check",
+        "Monthly RSI (14)", "Weekly RSI (14)", "Weekly RSI Rising", "20 DMA", "50 DMA", "200 DMA",
+        "MA Alignment", "Bullish Weekly Candle", "Weekly Reversal Breakout", "Strategy Setups",
+        "Optional Stage Context", "6M RS vs Nifty (%)", "System Category", "Data Status",
     ]
-    display_cols = [c for c in preferred if c in result.columns]
-    st.dataframe(
-        result[display_cols].sort_values(
-            ["Quality Score / 30", "6M RS vs Nifty (%)"],
-            ascending=[False, False],
-            na_position="last"
-        ),
-        use_container_width=True,
-        hide_index=True
-    )
-
-    st.subheader("Monthly SIP planning")
-    budget = int(st.session_state.get("vbs_sip", 10000))
-    candidates = result[result["System Category"] == "Research candidate"].copy()
-    if len(candidates) == 0 or budget == 0:
-        st.write("No stocks currently meet all dashboard research filters, or the SIP budget is zero. The system does not force an allocation; keep the amount unallocated until you review suitable candidates.")
+    display_columns = [col for col in preferred_columns if col in result.columns]
+    sort_columns = [col for col in ["Quality Score / 30", "6M RS vs Nifty (%)"] if col in result.columns]
+    if sort_columns:
+        result_view = result.sort_values(sort_columns, ascending=[False] * len(sort_columns), na_position="last")
     else:
-        candidates = candidates.sort_values(["Quality Score / 30", "6M RS vs Nifty (%)"], ascending=False)
+        result_view = result
+    st.dataframe(result_view[display_columns], use_container_width=True, hide_index=True)
+
+    with st.expander("Strategy rules used in this version"):
+        st.markdown(
+            "**Value Recovery:** Monthly RSI 38–42; weekly RSI above the selected threshold (default 48) and rising; "
+            "bullish weekly candle; price recovering towards the 50-DMA or rising above a rising 20-DMA.\n\n"
+            "**Long-term Pullback:** 20-DMA > 50-DMA > 200-DMA; price within 3% of the 50-DMA or in a controlled zone "
+            "around the 200-DMA; weekly RSI stabilising. Monthly RSI above 40 is supportive context, not a hard filter.\n\n"
+            "**Deep Value:** 200-DMA > 50-DMA > 20-DMA; Monthly RSI 38–42; weekly RSI above 45 and rising; "
+            "bullish weekly candle plus a close above the prior week's high. This is a higher-risk setup.\n\n"
+            "The 30-week Stage label is optional context only. These technical rules are screening definitions for this dashboard, "
+            "not a claim that they are the official rules of any third party."
+        )
+
+    st.subheader("4. Monthly SIP planning")
+    budget = int(st.session_state.get("vbs_v3_sip", 10000))
+    candidates = result[result["System Category"] == "Research candidate — manual review"].copy()
+    if budget <= 0 or candidates.empty:
+        st.write(
+            "No stocks currently pass all technical, fundamental-coverage and PEG screening conditions, "
+            "or the planning budget is zero. The system leaves the budget unallocated rather than forcing a purchase."
+        )
+    else:
+        candidates = candidates.sort_values(["Quality Score / 30", "6M RS vs Nifty (%)"], ascending=[False, False], na_position="last")
         candidates["Illustrative Monthly Amount (₹)"] = (budget / len(candidates)).round(0).astype(int)
-        candidates["Illustrative Monthly Amount (₹)"] = candidates["Illustrative Monthly Amount (₹)"].astype(int)
-        # Correct rounding so the displayed total equals the budget.
-        diff = budget - int(candidates["Illustrative Monthly Amount (₹)"].sum())
-        if diff:
-            candidates.iloc[0, candidates.columns.get_loc("Illustrative Monthly Amount (₹)")] += diff
-        st.caption("Equal-split illustration among dashboard research candidates only. Review fundamentals, valuation, liquidity and risk before any investment.")
-        st.dataframe(candidates[["Company", "Yahoo Ticker", "Quality Score / 30", "PEG", "Stage", "Illustrative Monthly Amount (₹)"]], use_container_width=True, hide_index=True)
+        difference = budget - int(candidates["Illustrative Monthly Amount (₹)"].sum())
+        if difference:
+            candidates.iloc[0, candidates.columns.get_loc("Illustrative Monthly Amount (₹)")] += difference
+        st.caption("Equal-split illustration only. Review business quality, valuation, liquidity, entry price and risk before investing.")
+        st.dataframe(
+            candidates[["Company", "Yahoo Ticker", "Strategy Setups", "Quality Score / 30", "PEG", "Illustrative Monthly Amount (₹)"]],
+            use_container_width=True,
+            hide_index=True,
+        )
         st.metric("Illustrative budget allocated", f"₹{budget:,.0f}")
 
-    st.subheader("Data coverage and limitations")
-    detected = st.session_state.get("vbs_detected_cols", [])
-    st.write("Fundamental fields detected: " + (", ".join(detected) if detected else "No recognised fundamental columns. Check your Screener.in CSV headings."))
+    st.subheader("5. Data coverage and limitations")
+    detected = st.session_state.get("vbs_v3_detected_cols", [])
+    st.write("Fundamental fields detected: " + (", ".join(detected) if detected else "None recognised — check Screener CSV column headings."))
     st.warning(
-        "The Quality Score is a simple rule-based screening aid, not a complete fundamental analysis. "
-        "PEG and P/E are screening indicators, not intrinsic value. Reverse DCF, intrinsic value and margin of safety "
-        "are intentionally not calculated because a reliable multi-year free-cash-flow history and additional assumptions are required."
+        "Quality Score retains six 5-point checks: ROCE, ROE, profit growth, sales growth, debt/equity and promoter holding. "
+        "Missing values are shown through the coverage column and prevent a stock from becoming a research candidate. "
+        "PEG is only a screening indicator, not intrinsic value. Reverse DCF, intrinsic value and margin of safety are not "
+        "calculated because reliable multi-year cash-flow data and explicit assumptions are not supplied by these CSV files."
     )
-    csv_bytes = result.to_csv(index=False).encode("utf-8-sig")
-    st.download_button("Download screening results (CSV)", data=csv_bytes, file_name="value_buy_system_results.csv", mime="text/csv")
-    st.caption(f"Last generated: {datetime.now().strftime('%d %b %Y, %I:%M %p')} (local app time)")
+    export_bytes = result.to_csv(index=False).encode("utf-8-sig")
+    st.download_button(
+        "Download VALUE BUY SYSTEM v3 results (CSV)",
+        data=export_bytes,
+        file_name="value_buy_system_v3_results.csv",
+        mime="text/csv",
+    )
+    st.caption(f"Last generated: {datetime.now().strftime('%d %b %Y, %I:%M %p')} (app server time)")
