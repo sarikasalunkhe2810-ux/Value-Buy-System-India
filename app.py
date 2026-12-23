@@ -446,7 +446,16 @@ try:
     company_col = find_column(screener, ["Company", "Company Name", "Name"])
     if company_col is None:
         raise ValueError("Could not find the Company column in your Screener CSV.")
-    screener = screener[screener[company_col].astype(str).str.strip().str.lower().ne("company")].reset_index(drop=True)
+
+    # Remove blank company rows and repeated header rows before mapping.
+    # Earlier builds treated blank company names as 'No safe match', inflating the count.
+    screener[company_col] = screener[company_col].astype("string").str.strip()
+    valid_company = (
+        screener[company_col].notna()
+        & screener[company_col].ne("")
+        & screener[company_col].str.lower().ne("company")
+    )
+    screener = screener.loc[valid_company].reset_index(drop=True)
     mapping, company_col = build_mapping(screener, nifty)
 except Exception as exc:
     st.error(f"CSV reading / ticker mapping error: {exc}")
@@ -485,13 +494,25 @@ for idx, value in enumerate(edited_mapping["Yahoo Ticker"].tolist()):
 mapped_count = len(manual_tickers)
 exact_count = int((mapping["Mapping Status"] == "Exact").sum())
 alias_count = int((mapping["Mapping Status"] == "Verified alias").sum())
+no_safe_count = int((mapping["Mapping Status"] == "No safe match").sum())
+alias_missing_count = int((mapping["Mapping Status"] == "Alias not present in Nifty file").sum())
 not_mapped_count = int(mapping["Yahoo Ticker"].eq("").sum())
-c1, c2, c3, c4 = st.columns(4)
+c1, c2, c3, c4, c5 = st.columns(5)
 c1.metric("Screener companies", len(screener))
 c2.metric("Exact matches", exact_count)
 c3.metric("Verified aliases", alias_count)
-c4.metric("Still unmatched", not_mapped_count)
-st.caption(f"Tickers selected for download: {mapped_count}. Manually entered tickers are the user's responsibility to verify.")
+c4.metric("No safe match", no_safe_count)
+c5.metric("Alias absent from Nifty file", alias_missing_count)
+st.caption(f"Tickers selected for download: {mapped_count}. Total unmatched: {not_mapped_count}. Manually entered tickers are the user's responsibility to verify.")
+
+# Export the full mapping review so unresolved names can be checked without screenshots.
+mapping_export = mapping[["Company", "Nifty 500 Match", "Yahoo Ticker", "Mapping Status"]].to_csv(index=False).encode("utf-8-sig")
+st.download_button(
+    "Download ticker mapping review (CSV)",
+    data=mapping_export,
+    file_name="value_buy_system_v3_ticker_mapping_review.csv",
+    mime="text/csv",
+)
 
 # ------------------------- Run screening -------------------------
 if st.button("Fetch market data and run VALUE BUY SYSTEM v3", type="primary", disabled=(mapped_count == 0)):
