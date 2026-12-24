@@ -7,18 +7,18 @@ import streamlit as st
 import yfinance as yf
 
 # ============================================================
-# VALUE BUY SYSTEM — INDIA v3.3
+# VALUE BUY SYSTEM — INDIA v3.4
 # Combined Value Recovery + Long-term Pullback + Deep Value
 # Exact/curated ticker mapping only. Fuzzy matches are NEVER used
 # for market-data downloads.
 # ============================================================
 
-st.set_page_config(page_title="Value Buy System | India v3.3", page_icon="📊", layout="wide")
+st.set_page_config(page_title="Value Buy System | India v3.4", page_icon="📊", layout="wide")
 st.title("📊 VALUE BUY SYSTEM — INDIA")
-st.caption("Nifty 500 | Fundamental Quality | Valuation Screen | Combined Value-Buy Technical Engine")
+st.caption("Nifty 500 | Value Buy + GFS + Weinstein Stage Analysis | Fundamental Quality | Valuation Screen")
 st.info(
-    "Version 3.3. Your original fundamental score is retained. Technical setups are now "
-    "Value Recovery, Long-term Pullback and Deep Value. Stage Analysis is optional context only. "
+    "Version 3.4. Your original fundamental score is retained. Technical engines now include "
+    "Value Recovery, Long-term Pullback, Deep Value, Regular GFS, Advanced GFS and a separate Weinstein Stage Analysis module. "
     "Ticker mapping uses exact matches and verified aliases; uncertain names are never auto-mapped."
 )
 
@@ -440,6 +440,90 @@ def technical_metrics(hist, monthly_rsi_low, monthly_rsi_high, weekly_rsi_value)
     monthly_rsi_series = calculate_rsi(monthly_close, 14)
     current_mrsi = float(monthly_rsi_series.iloc[-1]) if len(monthly_rsi_series) >= 1 else np.nan
 
+    # Daily RSI for GFS uses only the last completed daily candle. Before
+    # 15:35 IST, today's still-forming candle is excluded.
+    india_now = pd.Timestamp.now(tz="Asia/Kolkata")
+    hist_dates = pd.Index(pd.to_datetime(hist.index).date)
+    # Exclude today's row only when a same-day bar exists and the NSE session
+    # is still open. On weekends/holidays, retain the latest available session.
+    today_has_bar = bool(np.any(hist_dates == india_now.date()))
+    before_market_close = (india_now.hour, india_now.minute) < (15, 35)
+    if today_has_bar and before_market_close:
+        daily_complete = hist.loc[hist_dates < india_now.date()].copy()
+    else:
+        daily_complete = hist.loc[hist_dates <= india_now.date()].copy()
+    daily_complete_close = pd.to_numeric(daily_complete["Close"], errors="coerce").dropna()
+    daily_rsi_series = calculate_rsi(daily_complete_close, 14)
+    if len(daily_rsi_series) >= 2:
+        current_drsi = float(daily_rsi_series.iloc[-1])
+        previous_drsi = float(daily_rsi_series.iloc[-2])
+    else:
+        current_drsi = np.nan
+        previous_drsi = np.nan
+    daily_cross_40 = bool(pd.notna(current_drsi) and pd.notna(previous_drsi) and previous_drsi <= 40 < current_drsi)
+    daily_cross_60 = bool(pd.notna(current_drsi) and pd.notna(previous_drsi) and previous_drsi < 60 <= current_drsi)
+
+    gfs_structure = bool(pd.notna(current_mrsi) and pd.notna(current_wrsi) and current_mrsi >= 60 and current_wrsi >= 60)
+    regular_gfs_setup = bool(gfs_structure and daily_cross_40)
+    regular_gfs_developing = bool(gfs_structure and pd.notna(current_drsi) and 38 <= current_drsi <= 45 and not daily_cross_40)
+    advanced_gfs_setup = bool(gfs_structure and pd.notna(current_drsi) and current_drsi >= 60)
+
+    if not gfs_structure:
+        regular_gfs_status = "Not aligned — monthly and weekly RSI must both be ≥60"
+        advanced_gfs_status = "Not aligned — monthly and weekly RSI must both be ≥60"
+    elif pd.isna(current_drsi):
+        regular_gfs_status = "Insufficient completed daily RSI history"
+        advanced_gfs_status = "Insufficient completed daily RSI history"
+    else:
+        if regular_gfs_setup:
+            regular_gfs_status = "Setup formed — daily RSI crossed above 40; wait for signal-candle high break"
+        elif regular_gfs_developing:
+            regular_gfs_status = "Developing — daily RSI in 38–45 pullback zone; wait for cross above 40"
+        elif current_drsi > 45:
+            regular_gfs_status = "Higher-timeframe trend aligned — wait for daily pullback near 40"
+        else:
+            regular_gfs_status = "Higher-timeframe trend aligned — daily RSI has not triggered"
+        if advanced_gfs_setup:
+            advanced_gfs_status = "60/60/60 RSI alignment — review signal candle and risk"
+        elif current_drsi >= 55:
+            advanced_gfs_status = "Developing — daily RSI approaching 60"
+        else:
+            advanced_gfs_status = "Not aligned — daily RSI below 60"
+
+    signal_high = np.nan
+    signal_low = np.nan
+    swing_low = np.nan
+    if not daily_complete.empty:
+        last_daily = daily_complete.iloc[-1]
+        signal_high = float(last_daily["High"]) if "High" in daily_complete.columns and pd.notna(last_daily.get("High")) else np.nan
+        signal_low = float(last_daily["Low"]) if "Low" in daily_complete.columns and pd.notna(last_daily.get("Low")) else np.nan
+        if "Low" in daily_complete.columns:
+            recent_lows = pd.to_numeric(daily_complete["Low"], errors="coerce").dropna().tail(10)
+            swing_low = float(recent_lows.min()) if not recent_lows.empty else signal_low
+        else:
+            swing_low = signal_low
+    stop_reference = swing_low * 0.995 if pd.notna(swing_low) else np.nan
+    risk_per_share = signal_high - stop_reference if pd.notna(signal_high) and pd.notna(stop_reference) else np.nan
+    target_3r = signal_high + 3 * risk_per_share if pd.notna(risk_per_share) and risk_per_share > 0 else np.nan
+
+    result["Daily RSI (14)"] = current_drsi
+    result["Previous Daily RSI"] = previous_drsi
+    result["Daily RSI Crossed Above 40"] = daily_cross_40
+    result["Daily RSI Crossed Above 60"] = daily_cross_60
+    result["Last Completed Day"] = daily_complete.index[-1].date().isoformat() if not daily_complete.empty else "N/A"
+    result["Daily RSI Status"] = "OK" if pd.notna(current_drsi) and pd.notna(previous_drsi) else f"Insufficient completed daily bars ({len(daily_complete_close)}/15 required)"
+    result["GFS Structure Aligned"] = gfs_structure
+    result["Regular GFS Setup"] = regular_gfs_setup
+    result["Regular GFS Developing"] = regular_gfs_developing
+    result["Regular GFS Status"] = regular_gfs_status
+    result["Advanced GFS Setup"] = advanced_gfs_setup
+    result["Advanced GFS Status"] = advanced_gfs_status
+    result["GFS Signal Candle High"] = signal_high
+    result["GFS Signal Candle Low"] = signal_low
+    result["GFS Swing-Low Stop Reference"] = stop_reference
+    result["GFS Risk per Share"] = risk_per_share if pd.notna(risk_per_share) and risk_per_share > 0 else np.nan
+    result["GFS Indicative 1:3 Target"] = target_3r
+
     result["Weekly RSI (14)"] = current_wrsi
     result["Previous Weekly RSI"] = previous_wrsi
     result["Weekly RSI Rising"] = weekly_rising
@@ -573,6 +657,130 @@ def technical_metrics(hist, monthly_rsi_low, monthly_rsi_high, weekly_rsi_value)
     result["Optional Stage Context"] = stage_context
     return result
 
+
+def weinstein_stage_analysis(hist, benchmark_close=None, slope_threshold_pct=1.0, ma_proximity_pct=5.0):
+    """Rule-based Weinstein stage estimate from completed weekly bars.
+
+    This is a transparent screening aid, not a replacement for manual weekly-chart review.
+    It uses 30-week SMA slope, price position, prior trend, relative strength and volume.
+    """
+    empty = {
+        "Weinstein Stage": "Insufficient data",
+        "30W SMA": np.nan,
+        "30W MA Slope (4W %)": np.nan,
+        "Price vs 30W MA (%)": np.nan,
+        "Prior 26W Trend Return (%)": np.nan,
+        "Stage RS vs Nifty": "Unavailable",
+        "Weekly Volume / Prior 10W Avg": np.nan,
+        "Stage Volume Confirmation": False,
+        "10W Price Breakout": False,
+        "Stage Analysis Interpretation": "Need at least 35 completed weekly bars",
+    }
+    if hist is None or hist.empty or "Close" not in hist.columns:
+        return empty
+
+    india_today = pd.Timestamp.now(tz="Asia/Kolkata").date()
+    last_week_end = _last_completed_week_end(india_today)
+    cols = [c for c in ["Open", "High", "Low", "Close", "Volume"] if c in hist.columns]
+    if "Close" not in cols:
+        return empty
+    agg = {"Close": "last"}
+    if "Open" in cols: agg["Open"] = "first"
+    if "High" in cols: agg["High"] = "max"
+    if "Low" in cols: agg["Low"] = "min"
+    if "Volume" in cols: agg["Volume"] = "sum"
+    weekly_all = hist[cols].resample("W-FRI").agg(agg).dropna(subset=["Close"])
+    weekly = weekly_all.loc[[idx.date() <= last_week_end for idx in weekly_all.index]]
+    wc = pd.to_numeric(weekly["Close"], errors="coerce").dropna()
+    if len(wc) < 35:
+        out = empty.copy()
+        out["Stage Analysis Interpretation"] = f"Insufficient completed weekly history ({len(wc)}/35 required)"
+        return out
+
+    sma30 = wc.rolling(30).mean()
+    current_sma = float(sma30.iloc[-1])
+    prior_sma = float(sma30.iloc[-5]) if len(sma30) >= 5 else np.nan
+    last_price = float(wc.iloc[-1])
+    slope_pct = (current_sma / prior_sma - 1.0) * 100 if pd.notna(prior_sma) and prior_sma else np.nan
+    price_vs_ma = (last_price / current_sma - 1.0) * 100 if current_sma else np.nan
+    prior_26w = (wc.iloc[-5] / wc.iloc[-31] - 1.0) * 100 if len(wc) >= 31 and wc.iloc[-31] else np.nan
+
+    # Relative-strength line = stock weekly close / Nifty weekly close.
+    rs_status = "Unavailable"
+    if benchmark_close is not None and not benchmark_close.empty:
+        benchmark_weekly = benchmark_close.resample("W-FRI").last().dropna()
+        aligned = pd.concat([wc.rename("stock"), benchmark_weekly.rename("benchmark")], axis=1).dropna()
+        if len(aligned) >= 14 and aligned["benchmark"].iloc[-1] != 0:
+            rs_line = aligned["stock"] / aligned["benchmark"]
+            rs_average = rs_line.rolling(13).mean()
+            rs_status = "Outperforming Nifty" if rs_line.iloc[-1] > rs_average.iloc[-1] else "Underperforming Nifty"
+
+    volume_ratio = np.nan
+    volume_confirm = False
+    if "Volume" in weekly.columns and len(weekly) >= 11:
+        vol = pd.to_numeric(weekly["Volume"], errors="coerce")
+        prior_avg = vol.iloc[-11:-1].mean()
+        if pd.notna(prior_avg) and prior_avg > 0:
+            volume_ratio = float(vol.iloc[-1] / prior_avg)
+            volume_confirm = bool(volume_ratio >= 1.5)
+
+    breakout = False
+    if "High" in weekly.columns and len(weekly) >= 11:
+        prior_10w_high = pd.to_numeric(weekly["High"], errors="coerce").iloc[-11:-1].max()
+        breakout = bool(pd.notna(prior_10w_high) and wc.iloc[-1] > prior_10w_high)
+
+    if pd.isna(slope_pct) or pd.isna(price_vs_ma):
+        stage = "Insufficient data"
+        interpretation = "30-week average history unavailable"
+    elif price_vs_ma > 0 and slope_pct >= slope_threshold_pct:
+        stage = "Stage 2 — Advancing"
+        confirmations = [rs_status == "Outperforming Nifty", volume_confirm and breakout]
+        if all(confirmations):
+            interpretation = "Advancing trend; relative strength and breakout volume confirm"
+        elif confirmations[0] or confirmations[1]:
+            interpretation = "Advancing trend; one confirmation present, review breakout quality"
+        else:
+            interpretation = "Price above rising 30W average; wait for stronger RS/volume confirmation"
+    elif price_vs_ma < 0 and slope_pct <= -slope_threshold_pct:
+        stage = "Stage 4 — Declining"
+        interpretation = "Price below falling 30W average; long-side trend is weak"
+    elif abs(slope_pct) < slope_threshold_pct and abs(price_vs_ma) <= ma_proximity_pct:
+        if pd.notna(prior_26w) and prior_26w > 10:
+            stage = "Stage 3 — Topping / Distribution"
+            interpretation = "30W average flattening after a prior advance; monitor support and RS deterioration"
+        else:
+            stage = "Stage 1 — Basing / Accumulation"
+            interpretation = "30W average flat and price near it after a weak/sideways prior trend; watch resistance breakout"
+    elif slope_pct >= slope_threshold_pct and price_vs_ma <= 0:
+        stage = "Stage 1 → 2 Transition"
+        interpretation = "30W average rising but price has not reclaimed it; transition not confirmed"
+    elif slope_pct <= -slope_threshold_pct and price_vs_ma >= 0:
+        stage = "Stage 3 → 4 Transition"
+        interpretation = "30W average falling but price remains above it; transition not confirmed"
+    elif price_vs_ma > ma_proximity_pct and slope_pct > -slope_threshold_pct:
+        stage = "Stage 2 Developing"
+        interpretation = "Price is above the 30W average, but average slope is not yet decisive"
+    elif price_vs_ma < -ma_proximity_pct and slope_pct < slope_threshold_pct:
+        stage = "Stage 4 Developing"
+        interpretation = "Price is below the 30W average, but average slope is not yet decisive"
+    else:
+        stage = "Stage Transition / Unclear"
+        interpretation = "Price, 30W average and preceding trend do not give a decisive stage"
+
+    return {
+        "Weinstein Stage": stage,
+        "30W SMA": current_sma,
+        "30W MA Slope (4W %)": float(slope_pct),
+        "Price vs 30W MA (%)": float(price_vs_ma),
+        "Prior 26W Trend Return (%)": float(prior_26w) if pd.notna(prior_26w) else np.nan,
+        "Stage RS vs Nifty": rs_status,
+        "Weekly Volume / Prior 10W Avg": volume_ratio,
+        "Stage Volume Confirmation": volume_confirm,
+        "10W Price Breakout": breakout,
+        "Stage Analysis Interpretation": interpretation,
+    }
+
+
 def download_prices(tickers):
     return yf.download(
         tickers=tickers,
@@ -688,7 +896,7 @@ st.download_button(
 )
 
 # ------------------------- Run screening -------------------------
-if st.button("Fetch market data and run VALUE BUY SYSTEM v3.3", type="primary", disabled=(mapped_count == 0)):
+if st.button("Fetch market data and run VALUE BUY SYSTEM v3.4", type="primary", disabled=(mapped_count == 0)):
     with st.spinner("Downloading up to 3 years of daily price history from Yahoo Finance..."):
         try:
             unique_tickers = list(dict.fromkeys(manual_tickers))
@@ -724,6 +932,7 @@ if st.button("Fetch market data and run VALUE BUY SYSTEM v3.3", type="primary", 
                 continue
 
             metrics = technical_metrics(hist, monthly_rsi_low, monthly_rsi_high, weekly_rsi_min)
+            metrics.update(weinstein_stage_analysis(hist, benchmark_close))
             close = hist["Close"].dropna()
             six_month_rs = np.nan
             if len(close) >= 126 and len(benchmark_close) >= 126:
@@ -786,7 +995,7 @@ if "vbs_v3_result" in st.session_state:
     # the underlying technical signals and their thresholds remain unchanged.
     result = add_watchlist_entry_plan(result, entry_band_pct, watch_proximity_pct)
     st.divider()
-    st.subheader("2. VALUE BUY SYSTEM v3.3 — dashboard summary")
+    st.subheader("2. VALUE BUY SYSTEM v3.4 — dashboard summary")
     total = len(result)
     recovery_count = int(result["Strategy Setups"].astype(str).str.contains("Value Recovery", regex=False).sum())
     pullback_count = int(result["Strategy Setups"].astype(str).str.contains("Long-term Pullback", regex=False).sum())
@@ -809,6 +1018,8 @@ if "vbs_v3_result" in st.session_state:
         "Weekly RSI (14)", "Weekly RSI Status", "Last Completed Week", "Weekly RSI Rising",
         "20 DMA", "50 DMA", "200 DMA", "MA Alignment", "Bullish Weekly Candle",
         "Weekly Reversal Breakout", "Strategy Setups", "Developing Setups", "Signal Status",
+        "Daily RSI (14)", "Regular GFS Status", "Advanced GFS Status", "Weinstein Stage",
+        "30W MA Slope (4W %)", "Stage RS vs Nifty", "Stage Volume Confirmation",
         "Optional Stage Context", "6M RS vs Nifty (%)", "System Category", "Data Status",
     ]
     display_columns = [col for col in preferred_columns if col in result.columns]
@@ -819,7 +1030,93 @@ if "vbs_v3_result" in st.session_state:
         result_view = result
     st.dataframe(result_view[display_columns], use_container_width=True, hide_index=True)
 
-    st.subheader("4. Value Buy Watchlist & Entry Planner")
+    # ------------------------- GFS Strategy Engine -------------------------
+    st.subheader("4. GFS Strategy Engine — Regular & Advanced")
+    st.caption(
+        "Grandfather = completed Monthly RSI; Father = completed Weekly RSI; Son = completed Daily RSI. "
+        "The dashboard uses the publicly described 60/60/40 pullback framework for Regular GFS and 60/60/60 alignment for Advanced GFS. "
+        "A setup is a scan result, not an automatic entry."
+    )
+    gfs_data = result[result.get("Data Status", pd.Series(index=result.index, dtype=str)).eq("OK")].copy()
+    regular_count = int(gfs_data.get("Regular GFS Setup", pd.Series(False, index=gfs_data.index)).fillna(False).sum())
+    regular_developing_count = int(gfs_data.get("Regular GFS Developing", pd.Series(False, index=gfs_data.index)).fillna(False).sum())
+    advanced_count = int(gfs_data.get("Advanced GFS Setup", pd.Series(False, index=gfs_data.index)).fillna(False).sum())
+    g1, g2, g3 = st.columns(3)
+    g1.metric("Regular GFS setups", regular_count)
+    g2.metric("Regular GFS developing", regular_developing_count)
+    g3.metric("Advanced GFS aligned", advanced_count)
+    gfs_columns = [
+        "Company", "Yahoo Ticker", "Monthly RSI (14)", "Weekly RSI (14)", "Daily RSI (14)",
+        "Regular GFS Status", "Advanced GFS Status", "GFS Signal Candle High",
+        "GFS Swing-Low Stop Reference", "GFS Risk per Share", "GFS Indicative 1:3 Target",
+    ]
+    gfs_columns = [col for col in gfs_columns if col in gfs_data.columns]
+    gfs_watch = gfs_data[
+        gfs_data.get("GFS Structure Aligned", pd.Series(False, index=gfs_data.index)).fillna(False)
+    ].copy()
+    if not gfs_watch.empty:
+        st.dataframe(gfs_watch[gfs_columns], use_container_width=True, hide_index=True)
+        st.download_button(
+            "Download GFS Strategy Scan (CSV)",
+            data=gfs_watch[gfs_columns].to_csv(index=False).encode("utf-8-sig"),
+            file_name="value_buy_v3_4_gfs_scan.csv",
+            mime="text/csv",
+        )
+    else:
+        st.info("No stocks currently meet the Monthly RSI ≥60 and Weekly RSI ≥60 GFS structure.")
+    with st.expander("GFS rules and risk references"):
+        st.markdown(
+            "**Regular GFS:** Monthly RSI ≥60, Weekly RSI ≥60, and Daily RSI crossing above 40 after a pullback. "
+            "A Daily RSI in the 38–45 zone without the cross is marked Developing. The signal-candle high is shown as a possible trigger reference.\n\n"
+            "**Advanced GFS:** Monthly RSI ≥60, Weekly RSI ≥60 and Daily RSI ≥60. This is a timeframe-alignment scan; it still needs a price-action entry review.\n\n"
+            "The dashboard shows a 10-session swing-low proxy with a small buffer and an illustrative 1:3 target. "
+            "These are planning references only: inspect the actual chart, liquidity, gap risk and position size before any trade. "
+            "The rules are based on public descriptions and are not represented as a complete substitute for paid training material."
+        )
+
+    # ------------------------- Weinstein Stage Analysis Engine -------------------------
+    st.subheader("5. Weinstein Stage Analysis — weekly trend engine")
+    st.caption(
+        "Rule-based stage estimate using completed weekly bars, the 30-week moving average, its slope, price position, "
+        "relative strength versus Nifty and volume/breakout confirmation. Stage transitions remain explicitly labelled."
+    )
+    stage_columns = [
+        "Company", "Yahoo Ticker", "Weinstein Stage", "30W SMA", "30W MA Slope (4W %)",
+        "Price vs 30W MA (%)", "Prior 26W Trend Return (%)", "Stage RS vs Nifty",
+        "Weekly Volume / Prior 10W Avg", "Stage Volume Confirmation", "10W Price Breakout",
+        "Stage Analysis Interpretation",
+    ]
+    stage_columns = [col for col in stage_columns if col in result.columns]
+    stage_data = result[result.get("Data Status", pd.Series(index=result.index, dtype=str)).eq("OK")].copy()
+    stage_counts = stage_data.get("Weinstein Stage", pd.Series(dtype=str)).value_counts()
+    st.write("Stage distribution across stocks with usable market data:")
+    sc1, sc2, sc3, sc4 = st.columns(4)
+    sc1.metric("Stage 1 / Basing", int(stage_counts.get("Stage 1 — Basing / Accumulation", 0)))
+    sc2.metric("Stage 2 / Advancing", int(stage_data.get("Weinstein Stage", pd.Series(dtype=str)).astype(str).str.startswith("Stage 2").sum()))
+    sc3.metric("Stage 3 / Topping", int(stage_counts.get("Stage 3 — Topping / Distribution", 0)))
+    sc4.metric("Stage 4 / Declining", int(stage_data.get("Weinstein Stage", pd.Series(dtype=str)).astype(str).str.startswith("Stage 4").sum()))
+    if not stage_data.empty:
+        stage_data = stage_data.sort_values(["Weinstein Stage", "6M RS vs Nifty (%)"], ascending=[True, False], na_position="last")
+        st.dataframe(stage_data[stage_columns], use_container_width=True, hide_index=True)
+        st.download_button(
+            "Download Weinstein Stage Analysis (CSV)",
+            data=stage_data[stage_columns].to_csv(index=False).encode("utf-8-sig"),
+            file_name="value_buy_v3_4_weinstein_stage_analysis.csv",
+            mime="text/csv",
+        )
+    else:
+        st.info("No usable market data is available for Stage Analysis.")
+    with st.expander("How the Stage Analysis estimate works"):
+        st.markdown(
+            "**Stage 1:** 30-week average is relatively flat, price is near it, and the preceding 26-week trend (ending four weeks earlier) was weak/sideways.\n\n"
+            "**Stage 2:** Price is above a rising 30-week average. Relative strength and volume-supported breakouts provide additional confirmation.\n\n"
+            "**Stage 3:** 30-week average flattens near price after a prior advance measured over the 26 weeks ending four weeks earlier.\n\n"
+            "**Stage 4:** Price is below a falling 30-week average.\n\n"
+            "The 1% four-week slope and 5% price-proximity thresholds are explicit screening conventions, not universal Weinstein rules. "
+            "A rule-based stage is a first pass; inspect the weekly chart, base, resistance/support, relative strength and volume manually."
+        )
+
+    st.subheader("6. Value Buy Watchlist & Entry Planner")
     st.caption(
         f"The planner uses the nearest available 50-DMA or 200-DMA as a reference, with a +/- {entry_band_pct:.1f}% band. "
         f"Stocks within {watch_proximity_pct:.1f}% of either moving average, near the Monthly RSI 38–42 zone, or showing improving weekly RSI are highlighted. "
@@ -850,7 +1147,7 @@ if "vbs_v3_result" in st.session_state:
         st.download_button(
             "Download Value Buy Watchlist & Entry Planner (CSV)",
             data=watch_export,
-            file_name="value_buy_v3_3_watchlist_entry_planner.csv",
+            file_name="value_buy_v3_4_watchlist_entry_planner.csv",
             mime="text/csv",
         )
     else:
@@ -873,13 +1170,13 @@ if "vbs_v3_result" in st.session_state:
             "around the 200-DMA; weekly RSI stabilising. Monthly RSI above 40 is supportive context, not a hard filter.\n\n"
             "**Deep Value:** 200-DMA > 50-DMA > 20-DMA; Monthly RSI 38–42; weekly RSI above 45 and rising; "
             "bullish weekly candle plus a close above the prior week's high. This is a higher-risk setup.\n\n"
-            "The 30-week Stage label is optional context only. RSI and weekly candle confirmation use completed periods: "
+            "The Optional Stage Context column is a compact legacy label; the separate Weinstein Stage engine provides the fuller rule-based assessment. RSI and weekly candle confirmation use completed periods: "
             "the current calendar week and current calendar month are excluded. A Developing label means the core structure "
             "is present but its final weekly confirmation is still missing. These are screening definitions for this dashboard, "
             "not a claim that they are the official rules of any third party."
         )
 
-    st.subheader("5. Monthly SIP planning")
+    st.subheader("7. Monthly SIP planning")
     budget = int(st.session_state.get("vbs_v3_sip", 10000))
     candidates = result[result["System Category"] == "Research candidate — manual review"].copy()
     if budget <= 0 or candidates.empty:
@@ -901,23 +1198,23 @@ if "vbs_v3_result" in st.session_state:
         )
         st.metric("Illustrative budget allocated", f"₹{budget:,.0f}")
 
-    st.subheader("6. Data coverage and limitations")
+    st.subheader("8. Data coverage and limitations")
     detected = st.session_state.get("vbs_v3_detected_cols", [])
     st.write("Fundamental fields detected: " + (", ".join(detected) if detected else "None recognised — check Screener CSV column headings."))
     st.warning(
-        "Version 3.3 uses completed weekly and monthly candles for RSI and weekly confirmation; daily moving averages use the latest available daily close. "
-        "Monthly/weekly RSI history status is shown where a newly listed stock lacks 15 completed periods. "
+        "Version 3.4 uses completed daily, weekly and monthly candles for GFS/Value Buy RSI and weekly confirmation; daily moving averages use the latest available daily close. "
+        "Monthly/weekly/daily RSI history status is shown where a newly listed stock lacks 15 completed periods. "
         "Quality Score retains six 5-point checks: ROCE, ROE, profit growth, sales growth, debt/equity and promoter holding. "
         "Missing values are shown through the coverage column and prevent a stock from becoming a research candidate. "
-        "The watchlist reference band does not alter technical setup rules and is not a buy/sell instruction. "
+        "The GFS and Weinstein modules are independent screening engines; their signals are not buy/sell instructions. The watchlist reference band does not alter Value Buy setup rules. "
         "PEG is only a screening indicator, not intrinsic value. Reverse DCF, intrinsic value and margin of safety are not "
         "calculated because reliable multi-year cash-flow data and explicit assumptions are not supplied by these CSV files."
     )
     export_bytes = result.to_csv(index=False).encode("utf-8-sig")
     st.download_button(
-        "Download VALUE BUY SYSTEM v3.3 full results (CSV)",
+        "Download VALUE BUY SYSTEM v3.4 full results (CSV)",
         data=export_bytes,
-        file_name="value_buy_system_v3_3_results.csv",
+        file_name="value_buy_system_v3_4_results.csv",
         mime="text/csv",
     )
     st.caption(f"Last generated: {datetime.now().strftime('%d %b %Y, %I:%M %p')} (app server time)")
