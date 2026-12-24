@@ -7,17 +7,17 @@ import streamlit as st
 import yfinance as yf
 
 # ============================================================
-# VALUE BUY SYSTEM — INDIA v3.2
+# VALUE BUY SYSTEM — INDIA v3.3
 # Combined Value Recovery + Long-term Pullback + Deep Value
 # Exact/curated ticker mapping only. Fuzzy matches are NEVER used
 # for market-data downloads.
 # ============================================================
 
-st.set_page_config(page_title="Value Buy System | India v3.2", page_icon="📊", layout="wide")
+st.set_page_config(page_title="Value Buy System | India v3.3", page_icon="📊", layout="wide")
 st.title("📊 VALUE BUY SYSTEM — INDIA")
 st.caption("Nifty 500 | Fundamental Quality | Valuation Screen | Combined Value-Buy Technical Engine")
 st.info(
-    "Version 3.2. Your original fundamental score is retained. Technical setups are now "
+    "Version 3.3. Your original fundamental score is retained. Technical setups are now "
     "Value Recovery, Long-term Pullback and Deep Value. Stage Analysis is optional context only. "
     "Ticker mapping uses exact matches and verified aliases; uncertain names are never auto-mapped."
 )
@@ -207,6 +207,111 @@ def fundamental_quality(df):
 
     detected = [col for col in [roce_col, roe_col, profit_col, sales_col, debt_col, promoter_col] if col]
     return score, coverage, detected
+
+
+def add_watchlist_entry_plan(df, entry_band_pct=3.0, watch_proximity_pct=8.0):
+    """Add transparent reference-zone and watchlist fields without changing signals.
+
+    The nearest available 50-DMA or 200-DMA is used as a reference only.
+    The +/- band is a planning aid, not a buy recommendation or a stop-loss.
+    """
+    out = df.copy()
+    price_s = pd.to_numeric(out.get("Latest Price", pd.Series(np.nan, index=out.index)), errors="coerce")
+    ma50_s = pd.to_numeric(out.get("50 DMA", pd.Series(np.nan, index=out.index)), errors="coerce")
+    ma200_s = pd.to_numeric(out.get("200 DMA", pd.Series(np.nan, index=out.index)), errors="coerce")
+    monthly_s = pd.to_numeric(out.get("Monthly RSI (14)", pd.Series(np.nan, index=out.index)), errors="coerce")
+
+    out["Distance to 50 DMA (%)"] = (price_s / ma50_s - 1.0) * 100.0
+    out["Distance to 200 DMA (%)"] = (price_s / ma200_s - 1.0) * 100.0
+    out["Monthly RSI Zone"] = np.select(
+        [monthly_s.between(38, 42, inclusive="both"), monthly_s.between(34, 46, inclusive="both"), monthly_s < 34, monthly_s > 46],
+        ["Inside 38–42 target", "Near 38–42 target", "Below target zone", "Above target zone"],
+        default="Unavailable",
+    )
+    out["Monthly RSI Gap to 38–42"] = np.where(
+        monthly_s.isna(), np.nan,
+        np.where(monthly_s < 38, 38 - monthly_s, np.where(monthly_s > 42, monthly_s - 42, 0.0)),
+    )
+
+    refs, ref_names, lows, highs, band_gaps, band_statuses, priorities, reasons = [], [], [], [], [], [], [], []
+    priority_order = {"High": 0, "Medium": 1, "Watch": 2, "Monitor": 3}
+
+    for idx in out.index:
+        price = price_s.loc[idx]
+        ma50 = ma50_s.loc[idx]
+        ma200 = ma200_s.loc[idx]
+        d50 = out.at[idx, "Distance to 50 DMA (%)"] if "Distance to 50 DMA (%)" in out.columns else np.nan
+        d200 = out.at[idx, "Distance to 200 DMA (%)"] if "Distance to 200 DMA (%)" in out.columns else np.nan
+        options = []
+        if pd.notna(price) and price > 0:
+            if pd.notna(ma50) and ma50 > 0:
+                options.append((abs(price / ma50 - 1.0), "50 DMA", float(ma50)))
+            if pd.notna(ma200) and ma200 > 0:
+                options.append((abs(price / ma200 - 1.0), "200 DMA", float(ma200)))
+        if options:
+            _, ref_name, ref_value = min(options, key=lambda item: item[0])
+            low = ref_value * (1.0 - entry_band_pct / 100.0)
+            high = ref_value * (1.0 + entry_band_pct / 100.0)
+            if low <= price <= high:
+                band_gap = 0.0
+                band_status = "Inside reference band"
+            elif price > high:
+                band_gap = (price / high - 1.0) * 100.0
+                band_status = f"Above band by {band_gap:.1f}%"
+            else:
+                band_gap = (low / price - 1.0) * 100.0
+                band_status = f"Below band by {band_gap:.1f}%"
+        else:
+            ref_name, ref_value, low, high, band_gap = "Unavailable", np.nan, np.nan, np.nan, np.nan
+            band_status = "Reference unavailable"
+        refs.append(ref_name)
+        lows.append(low)
+        highs.append(high)
+        band_gaps.append(band_gap)
+        band_statuses.append(band_status)
+
+        signal = str(out.at[idx, "Signal Status"]) if "Signal Status" in out.columns else "No Setup"
+        setups = str(out.at[idx, "Strategy Setups"]) if "Strategy Setups" in out.columns else ""
+        developing = str(out.at[idx, "Developing Setups"]) if "Developing Setups" in out.columns else ""
+        monthly = monthly_s.loc[idx]
+        weekly_rising = bool(out.at[idx, "Weekly RSI Rising"]) if "Weekly RSI Rising" in out.columns and pd.notna(out.at[idx, "Weekly RSI Rising"]) else False
+        reasons_here = []
+        if signal == "Confirmed":
+            reasons_here.append(f"Confirmed setup: {setups}")
+        elif signal == "Developing":
+            reasons_here.append(f"Developing setup: {developing}")
+        if pd.notna(monthly) and 34 <= monthly <= 46:
+            reasons_here.append("Monthly RSI near the 38–42 target band")
+        if pd.notna(d50) and abs(float(d50)) <= watch_proximity_pct:
+            reasons_here.append(f"Price within {watch_proximity_pct:.0f}% of 50 DMA")
+        if pd.notna(d200) and abs(float(d200)) <= watch_proximity_pct:
+            reasons_here.append(f"Price within {watch_proximity_pct:.0f}% of 200 DMA")
+        if weekly_rising:
+            reasons_here.append("Weekly RSI rising")
+        if not reasons_here:
+            reasons_here.append("No nearby watchlist trigger")
+        reasons.append("; ".join(reasons_here))
+
+        nearest_gap = min([abs(float(x)) for x in [d50, d200] if pd.notna(x)], default=np.inf)
+        if signal == "Confirmed":
+            priority = "High"
+        elif signal == "Developing" or nearest_gap <= 5.0 or (pd.notna(monthly) and 34 <= monthly <= 46 and weekly_rising):
+            priority = "Medium"
+        elif nearest_gap <= watch_proximity_pct or (pd.notna(monthly) and 34 <= monthly <= 46) or weekly_rising:
+            priority = "Watch"
+        else:
+            priority = "Monitor"
+        priorities.append(priority)
+
+    out["Nearest MA Reference"] = refs
+    out["Reference Band Low"] = lows
+    out["Reference Band High"] = highs
+    out["Distance to Reference Band (%)"] = band_gaps
+    out["Reference Band Status"] = band_statuses
+    out["Watchlist Priority"] = priorities
+    out["Watchlist Reason"] = reasons
+    out["Watchlist Sort"] = out["Watchlist Priority"].map(priority_order).fillna(9)
+    return out
 
 # ------------------------- Technical indicators -------------------------
 def calculate_rsi(series, length=14):
@@ -490,6 +595,10 @@ st.sidebar.subheader("Technical thresholds")
 monthly_rsi_low = st.sidebar.number_input("Monthly RSI lower bound", min_value=1.0, max_value=99.0, value=38.0, step=1.0)
 monthly_rsi_high = st.sidebar.number_input("Monthly RSI upper bound", min_value=1.0, max_value=99.0, value=42.0, step=1.0)
 weekly_rsi_min = st.sidebar.number_input("Weekly RSI minimum — Value Recovery", min_value=1.0, max_value=99.0, value=48.0, step=1.0)
+st.sidebar.subheader("Watchlist & entry planner")
+entry_band_pct = st.sidebar.number_input("MA reference band (+/- %)", min_value=1.0, max_value=10.0, value=3.0, step=0.5)
+watch_proximity_pct = st.sidebar.number_input("Watchlist MA proximity (%)", min_value=3.0, max_value=20.0, value=8.0, step=1.0)
+st.sidebar.caption("These settings only flag proximity to moving averages. They do not change the three strategy rules.")
 
 screener_file = st.file_uploader("1. Upload Screener.in CSV", type=["csv"], key="v3_screener")
 nifty_file = st.file_uploader("2. Upload Nifty 500 constituents CSV", type=["csv"], key="v3_nifty")
@@ -579,7 +688,7 @@ st.download_button(
 )
 
 # ------------------------- Run screening -------------------------
-if st.button("Fetch market data and run VALUE BUY SYSTEM v3.2", type="primary", disabled=(mapped_count == 0)):
+if st.button("Fetch market data and run VALUE BUY SYSTEM v3.3", type="primary", disabled=(mapped_count == 0)):
     with st.spinner("Downloading up to 3 years of daily price history from Yahoo Finance..."):
         try:
             unique_tickers = list(dict.fromkeys(manual_tickers))
@@ -663,6 +772,7 @@ if st.button("Fetch market data and run VALUE BUY SYSTEM v3.2", type="primary", 
         return "Research candidate — manual review"
 
     result["System Category"] = result.apply(category, axis=1)
+    result = add_watchlist_entry_plan(result, entry_band_pct, watch_proximity_pct)
     st.session_state["vbs_v3_result"] = result
     st.session_state["vbs_v3_sip"] = int(sip_budget)
     st.session_state["vbs_v3_detected_cols"] = detected_cols
@@ -672,8 +782,11 @@ if st.button("Fetch market data and run VALUE BUY SYSTEM v3.2", type="primary", 
 # ------------------------- Results -------------------------
 if "vbs_v3_result" in st.session_state:
     result = st.session_state["vbs_v3_result"].copy()
+    # Recalculate only the planner's reference bands when sidebar settings change;
+    # the underlying technical signals and their thresholds remain unchanged.
+    result = add_watchlist_entry_plan(result, entry_band_pct, watch_proximity_pct)
     st.divider()
-    st.subheader("2. VALUE BUY SYSTEM v3.2 — dashboard summary")
+    st.subheader("2. VALUE BUY SYSTEM v3.3 — dashboard summary")
     total = len(result)
     recovery_count = int(result["Strategy Setups"].astype(str).str.contains("Value Recovery", regex=False).sum())
     pullback_count = int(result["Strategy Setups"].astype(str).str.contains("Long-term Pullback", regex=False).sum())
@@ -706,6 +819,52 @@ if "vbs_v3_result" in st.session_state:
         result_view = result
     st.dataframe(result_view[display_columns], use_container_width=True, hide_index=True)
 
+    st.subheader("4. Value Buy Watchlist & Entry Planner")
+    st.caption(
+        f"The planner uses the nearest available 50-DMA or 200-DMA as a reference, with a +/- {entry_band_pct:.1f}% band. "
+        f"Stocks within {watch_proximity_pct:.1f}% of either moving average, near the Monthly RSI 38–42 zone, or showing improving weekly RSI are highlighted. "
+        "These are monitoring zones only—not buy signals, stop-losses or price targets."
+    )
+    market_watch = result[result.get("Data Status", pd.Series(index=result.index, dtype=str)).eq("OK")].copy()
+    priority_counts = market_watch["Watchlist Priority"].value_counts() if not market_watch.empty else pd.Series(dtype=int)
+    w1, w2, w3, w4 = st.columns(4)
+    w1.metric("High priority", int(priority_counts.get("High", 0)))
+    w2.metric("Medium priority", int(priority_counts.get("Medium", 0)))
+    w3.metric("Watch", int(priority_counts.get("Watch", 0)))
+    w4.metric("Monitor", int(priority_counts.get("Monitor", 0)))
+    watch_columns = [
+        "Company", "Yahoo Ticker", "Latest Price", "Quality Score / 30", "PEG",
+        "Monthly RSI (14)", "Monthly RSI Zone", "Weekly RSI (14)", "Weekly RSI Rising",
+        "Nearest MA Reference", "Distance to 50 DMA (%)", "Distance to 200 DMA (%)",
+        "Reference Band Low", "Reference Band High", "Distance to Reference Band (%)",
+        "Reference Band Status", "Watchlist Priority", "Watchlist Reason", "System Category",
+    ]
+    watch_columns = [col for col in watch_columns if col in market_watch.columns]
+    if not market_watch.empty:
+        market_watch = market_watch.sort_values(
+            ["Watchlist Sort", "Distance to Reference Band (%)", "Quality Score / 30"],
+            ascending=[True, True, False], na_position="last",
+        )
+        st.dataframe(market_watch[watch_columns], use_container_width=True, hide_index=True)
+        watch_export = market_watch[watch_columns].to_csv(index=False).encode("utf-8-sig")
+        st.download_button(
+            "Download Value Buy Watchlist & Entry Planner (CSV)",
+            data=watch_export,
+            file_name="value_buy_v3_3_watchlist_entry_planner.csv",
+            mime="text/csv",
+        )
+    else:
+        st.info("No companies currently have usable market data for the watchlist. Check ticker mappings and Yahoo data status.")
+
+    with st.expander("How the Watchlist & Entry Planner works"):
+        st.markdown(
+            "**High:** A confirmed technical setup exists; fundamental and valuation checks still apply.\n\n"
+            "**Medium:** A setup is developing, price is within 5% of a 50-DMA/200-DMA, or Monthly RSI is near 38–42 while Weekly RSI is rising.\n\n"
+            "**Watch:** Price is within the selected MA proximity setting, Monthly RSI is near 38–42, or Weekly RSI is rising.\n\n"
+            "**Monitor:** No current watchlist trigger.\n\n"
+            "The reference band is calculated around the nearer available 50-DMA or 200-DMA. It is a chart-review reference only; it is not an automatic entry, stop-loss or target."
+        )
+
     with st.expander("Strategy rules used in this version"):
         st.markdown(
             "**Value Recovery:** Monthly RSI 38–42; weekly RSI above the selected threshold (default 48) and rising; "
@@ -720,7 +879,7 @@ if "vbs_v3_result" in st.session_state:
             "not a claim that they are the official rules of any third party."
         )
 
-    st.subheader("4. Monthly SIP planning")
+    st.subheader("5. Monthly SIP planning")
     budget = int(st.session_state.get("vbs_v3_sip", 10000))
     candidates = result[result["System Category"] == "Research candidate — manual review"].copy()
     if budget <= 0 or candidates.empty:
@@ -742,22 +901,23 @@ if "vbs_v3_result" in st.session_state:
         )
         st.metric("Illustrative budget allocated", f"₹{budget:,.0f}")
 
-    st.subheader("5. Data coverage and limitations")
+    st.subheader("6. Data coverage and limitations")
     detected = st.session_state.get("vbs_v3_detected_cols", [])
     st.write("Fundamental fields detected: " + (", ".join(detected) if detected else "None recognised — check Screener CSV column headings."))
     st.warning(
-        "Version 3.2 uses completed weekly and monthly candles for RSI and weekly confirmation; daily moving averages use the latest available daily close. "
+        "Version 3.3 uses completed weekly and monthly candles for RSI and weekly confirmation; daily moving averages use the latest available daily close. "
         "Monthly/weekly RSI history status is shown where a newly listed stock lacks 15 completed periods. "
         "Quality Score retains six 5-point checks: ROCE, ROE, profit growth, sales growth, debt/equity and promoter holding. "
         "Missing values are shown through the coverage column and prevent a stock from becoming a research candidate. "
+        "The watchlist reference band does not alter technical setup rules and is not a buy/sell instruction. "
         "PEG is only a screening indicator, not intrinsic value. Reverse DCF, intrinsic value and margin of safety are not "
         "calculated because reliable multi-year cash-flow data and explicit assumptions are not supplied by these CSV files."
     )
     export_bytes = result.to_csv(index=False).encode("utf-8-sig")
     st.download_button(
-        "Download VALUE BUY SYSTEM v3.2 results (CSV)",
+        "Download VALUE BUY SYSTEM v3.3 full results (CSV)",
         data=export_bytes,
-        file_name="value_buy_system_v3_2_results.csv",
+        file_name="value_buy_system_v3_3_results.csv",
         mime="text/csv",
     )
     st.caption(f"Last generated: {datetime.now().strftime('%d %b %Y, %I:%M %p')} (app server time)")
