@@ -1,5 +1,5 @@
 import re
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import numpy as np
 import pandas as pd
@@ -7,17 +7,17 @@ import streamlit as st
 import yfinance as yf
 
 # ============================================================
-# VALUE BUY SYSTEM — INDIA v3
+# VALUE BUY SYSTEM — INDIA v3.2
 # Combined Value Recovery + Long-term Pullback + Deep Value
 # Exact/curated ticker mapping only. Fuzzy matches are NEVER used
 # for market-data downloads.
 # ============================================================
 
-st.set_page_config(page_title="Value Buy System | India v3", page_icon="📊", layout="wide")
+st.set_page_config(page_title="Value Buy System | India v3.2", page_icon="📊", layout="wide")
 st.title("📊 VALUE BUY SYSTEM — INDIA")
 st.caption("Nifty 500 | Fundamental Quality | Valuation Screen | Combined Value-Buy Technical Engine")
 st.info(
-    "Version 3. Your original fundamental score is retained. Technical setups are now "
+    "Version 3.2. Your original fundamental score is retained. Technical setups are now "
     "Value Recovery, Long-term Pullback and Deep Value. Stage Analysis is optional context only. "
     "Ticker mapping uses exact matches and verified aliases; uncertain names are never auto-mapped."
 )
@@ -252,14 +252,28 @@ def extract_history(downloaded, ticker):
         return pd.DataFrame()
 
 
+def _last_completed_week_end(india_today):
+    """Return the latest Friday that is certainly a completed trading week.
+
+    During Monday-Friday, the current calendar week is deliberately excluded.
+    On Saturday/Sunday, the week ending on the immediately preceding Friday is
+    considered complete. This avoids using a still-forming Friday candle.
+    """
+    weekday = india_today.weekday()  # Monday=0 ... Sunday=6
+    days_back = weekday + 3 if weekday <= 4 else weekday - 4
+    return india_today - timedelta(days=days_back)
+
+
 def technical_metrics(hist, monthly_rsi_low, monthly_rsi_high, weekly_rsi_value):
     if hist.empty or "Close" not in hist.columns:
         return {"Data Status": "No Yahoo data"}
 
+    hist = hist.copy().sort_index()
     close = pd.to_numeric(hist["Close"], errors="coerce").dropna()
     if close.empty:
         return {"Data Status": "No closing prices"}
 
+    # Daily measures intentionally use the latest available daily close.
     result = {"Data Status": "OK", "Latest Price": float(close.iloc[-1])}
     result["20 DMA"] = float(close.rolling(20).mean().iloc[-1]) if len(close) >= 20 else np.nan
     result["50 DMA"] = float(close.rolling(50).mean().iloc[-1]) if len(close) >= 50 else np.nan
@@ -268,23 +282,39 @@ def technical_metrics(hist, monthly_rsi_low, monthly_rsi_high, weekly_rsi_value)
     result["52W Low"] = float(close.tail(252).min()) if len(close) >= 20 else np.nan
     result["1D Change (%)"] = float((close.iloc[-1] / close.iloc[-2] - 1) * 100) if len(close) > 1 else np.nan
 
-    # Weekly OHLC for RSI and confirmation.
-    ohlc_cols = [c for c in ["Open", "High", "Low", "Close", "Volume"] if c in hist.columns]
+    # Use India calendar dates regardless of the hosting server's timezone.
+    india_today = pd.Timestamp.now(tz="Asia/Kolkata").date()
+    last_week_end = _last_completed_week_end(india_today)
+    current_month_start = india_today.replace(day=1)
+
+    # Build weekly OHLC, then discard the current/incomplete week.
+    available_ohlc = [c for c in ["Open", "High", "Low", "Close", "Volume"] if c in hist.columns]
     weekly_aggregation = {"Close": "last"}
-    if "Open" in ohlc_cols:
+    if "Open" in available_ohlc:
         weekly_aggregation["Open"] = "first"
-    if "High" in ohlc_cols:
+    if "High" in available_ohlc:
         weekly_aggregation["High"] = "max"
-    if "Low" in ohlc_cols:
+    if "Low" in available_ohlc:
         weekly_aggregation["Low"] = "min"
-    if "Volume" in ohlc_cols:
+    if "Volume" in available_ohlc:
         weekly_aggregation["Volume"] = "sum"
-    weekly = hist[ohlc_cols].resample("W-FRI").agg(weekly_aggregation).dropna(subset=["Close"])
+
+    weekly_all = hist[available_ohlc].resample("W-FRI").agg(weekly_aggregation).dropna(subset=["Close"])
+    weekly = weekly_all.loc[[idx.date() <= last_week_end for idx in weekly_all.index]]
     weekly_close = weekly["Close"].dropna()
     weekly_rsi_series = calculate_rsi(weekly_close, 14)
-    current_wrsi = float(weekly_rsi_series.iloc[-1]) if len(weekly_rsi_series) >= 2 else np.nan
-    previous_wrsi = float(weekly_rsi_series.iloc[-2]) if len(weekly_rsi_series) >= 2 else np.nan
-    weekly_rising = bool(pd.notna(current_wrsi) and pd.notna(previous_wrsi) and current_wrsi > previous_wrsi)
+
+    if len(weekly_rsi_series) >= 2:
+        current_wrsi = float(weekly_rsi_series.iloc[-1])
+        previous_wrsi = float(weekly_rsi_series.iloc[-2])
+    else:
+        current_wrsi = np.nan
+        previous_wrsi = np.nan
+    weekly_rising = bool(
+        pd.notna(current_wrsi)
+        and pd.notna(previous_wrsi)
+        and current_wrsi > previous_wrsi
+    )
 
     bullish_week = False
     breakout_week = False
@@ -298,8 +328,10 @@ def technical_metrics(hist, monthly_rsi_low, monthly_rsi_high, weekly_rsi_value)
         )
         breakout_week = bool(latest_week["Close"] > previous_week["High"])
 
-    # Month-end close series; RSI is calculated on monthly closes, not daily RSI.
-    monthly_close = close.resample("ME").last().dropna()
+    # Monthly RSI uses only completed calendar months. The current month is
+    # intentionally excluded until its month-end has passed.
+    monthly_all = close.resample(pd.offsets.MonthEnd()).last().dropna()
+    monthly_close = monthly_all.loc[[idx.date() < current_month_start for idx in monthly_all.index]]
     monthly_rsi_series = calculate_rsi(monthly_close, 14)
     current_mrsi = float(monthly_rsi_series.iloc[-1]) if len(monthly_rsi_series) >= 1 else np.nan
 
@@ -309,6 +341,16 @@ def technical_metrics(hist, monthly_rsi_low, monthly_rsi_high, weekly_rsi_value)
     result["Monthly RSI (14)"] = current_mrsi
     result["Bullish Weekly Candle"] = bullish_week
     result["Weekly Reversal Breakout"] = breakout_week
+    result["Last Completed Week"] = weekly.index[-1].date().isoformat() if not weekly.empty else "N/A"
+    result["Last Completed Month"] = monthly_close.index[-1].date().isoformat() if not monthly_close.empty else "N/A"
+    if pd.notna(current_wrsi) and pd.notna(previous_wrsi):
+        weekly_rsi_status = "OK"
+    elif pd.notna(current_wrsi):
+        weekly_rsi_status = "RSI available; prior RSI needed to assess rising"
+    else:
+        weekly_rsi_status = f"Insufficient completed weeks ({len(weekly_close)}/15 required)"
+    result["Weekly RSI Status"] = weekly_rsi_status
+    result["Monthly RSI Status"] = "OK" if pd.notna(current_mrsi) else f"Insufficient completed months ({len(monthly_close)}/15 required)"
 
     ma20 = result["20 DMA"]
     ma50 = result["50 DMA"]
@@ -327,41 +369,45 @@ def technical_metrics(hist, monthly_rsi_low, monthly_rsi_high, weekly_rsi_value)
         alignment = "Insufficient MA history"
     result["MA Alignment"] = alignment
 
-    # A. Value Recovery: monthly RSI near 40; weekly RSI > 48 and rising;
-    # bullish weekly candle; price recovering towards the 50-DMA / 20-DMA.
+    # A. Value Recovery: all core conditions must pass on completed monthly
+    # and weekly bars. A bullish weekly candle is the final confirmation.
     ma_recovery = False
     if pd.notna(ma50):
-        near_50 = price >= ma50 * 0.95
+        near_50_recovery = price >= ma50 * 0.95
         rising_20 = pd.notna(ma20) and pd.notna(ma20_prior) and ma20 > ma20_prior and price > ma20
-        ma_recovery = bool(near_50 or rising_20)
-    value_recovery = bool(
+        ma_recovery = bool(near_50_recovery or rising_20)
+    value_recovery_core = bool(
         pd.notna(current_mrsi)
         and monthly_rsi_low <= current_mrsi <= monthly_rsi_high
         and pd.notna(current_wrsi)
         and current_wrsi > weekly_rsi_value
         and weekly_rising
-        and bullish_week
         and ma_recovery
     )
+    value_recovery = bool(value_recovery_core and bullish_week)
+    value_recovery_developing = bool(value_recovery_core and not bullish_week)
 
-    # B. Long-term Pullback: bullish MA alignment and price near 50-DMA or
-    # in a controlled zone around 200-DMA; weekly RSI should be stabilising.
+    # B. Long-term Pullback: preserve the established rules. If the bullish
+    # MA structure and pullback zone exist but weekly RSI has not stabilised,
+    # label it Developing rather than Confirmed.
     near_50 = bool(pd.notna(ma50) and abs(price / ma50 - 1) <= 0.03)
     near_200 = bool(pd.notna(ma200) and ma200 * 0.97 <= price <= ma200 * 1.08)
+    pullback_structure = bool(
+        alignment == "Bullish (20 > 50 > 200)" and (near_50 or near_200)
+    )
     weekly_stable = bool(
         pd.notna(current_wrsi)
         and pd.notna(previous_wrsi)
         and current_wrsi >= previous_wrsi - 2
     )
-    long_term_pullback = bool(
-        alignment == "Bullish (20 > 50 > 200)"
-        and (near_50 or near_200)
-        and weekly_stable
+    long_term_pullback = bool(pullback_structure and weekly_stable)
+    long_term_pullback_developing = bool(
+        pullback_structure and not weekly_stable and pd.notna(current_wrsi) and pd.notna(previous_wrsi)
     )
 
-    # C. Deep Value: bearish MA stack is allowed only with a confirmed weekly
-    # reversal. RSI alone is not a buy signal.
-    deep_value = bool(
+    # C. Deep Value: bearish MA stack + RSI recovery + bullish completed week;
+    # the close above the previous week's high is the final confirmation.
+    deep_value_core = bool(
         alignment == "Bearish (200 > 50 > 20)"
         and pd.notna(current_mrsi)
         and monthly_rsi_low <= current_mrsi <= monthly_rsi_high
@@ -369,8 +415,9 @@ def technical_metrics(hist, monthly_rsi_low, monthly_rsi_high, weekly_rsi_value)
         and current_wrsi > 45
         and weekly_rising
         and bullish_week
-        and breakout_week
     )
+    deep_value = bool(deep_value_core and breakout_week)
+    deep_value_developing = bool(deep_value_core and not breakout_week)
 
     setups = []
     if value_recovery:
@@ -379,10 +426,28 @@ def technical_metrics(hist, monthly_rsi_low, monthly_rsi_high, weekly_rsi_value)
         setups.append("Long-term Pullback")
     if deep_value:
         setups.append("Deep Value (higher risk)")
+
+    developing_setups = []
+    if value_recovery_developing:
+        developing_setups.append("Value Recovery")
+    if long_term_pullback_developing:
+        developing_setups.append("Long-term Pullback")
+    if deep_value_developing:
+        developing_setups.append("Deep Value")
+
+    if setups:
+        signal_status = "Confirmed"
+    elif developing_setups:
+        signal_status = "Developing"
+    else:
+        signal_status = "No Setup"
+
     result["Strategy Setups"] = ", ".join(setups) if setups else "No technical setup"
+    result["Developing Setups"] = ", ".join(developing_setups) if developing_setups else "None"
+    result["Signal Status"] = signal_status
     result["Technical Setup Found"] = bool(setups)
 
-    # Optional 30-week stage context; it does not decide any v3 setup.
+    # Optional 30-week stage context uses only completed weekly closes.
     if len(weekly_close) >= 35:
         sma30w = weekly_close.rolling(30).mean()
         now_sma = sma30w.iloc[-1]
@@ -402,7 +467,6 @@ def technical_metrics(hist, monthly_rsi_low, monthly_rsi_high, weekly_rsi_value)
         stage_context = "Insufficient data"
     result["Optional Stage Context"] = stage_context
     return result
-
 
 def download_prices(tickers):
     return yf.download(
@@ -515,7 +579,7 @@ st.download_button(
 )
 
 # ------------------------- Run screening -------------------------
-if st.button("Fetch market data and run VALUE BUY SYSTEM v3", type="primary", disabled=(mapped_count == 0)):
+if st.button("Fetch market data and run VALUE BUY SYSTEM v3.2", type="primary", disabled=(mapped_count == 0)):
     with st.spinner("Downloading up to 3 years of daily price history from Yahoo Finance..."):
         try:
             unique_tickers = list(dict.fromkeys(manual_tickers))
@@ -587,6 +651,8 @@ if st.button("Fetch market data and run VALUE BUY SYSTEM v3", type="primary", di
         if row.get("Data Status") != "OK":
             return "Insufficient market data"
         if not bool(row.get("Technical Setup Found", False)):
+            if row.get("Signal Status") == "Developing":
+                return "Watchlist — setup developing"
             return "Watchlist — no technical setup"
         if row.get("Quality Score / 30", 0) < QUALITY_THRESHOLD:
             return "Setup found — quality score below 20"
@@ -607,25 +673,29 @@ if st.button("Fetch market data and run VALUE BUY SYSTEM v3", type="primary", di
 if "vbs_v3_result" in st.session_state:
     result = st.session_state["vbs_v3_result"].copy()
     st.divider()
-    st.subheader("2. VALUE BUY SYSTEM v3 — dashboard summary")
+    st.subheader("2. VALUE BUY SYSTEM v3.2 — dashboard summary")
     total = len(result)
     recovery_count = int(result["Strategy Setups"].astype(str).str.contains("Value Recovery", regex=False).sum())
     pullback_count = int(result["Strategy Setups"].astype(str).str.contains("Long-term Pullback", regex=False).sum())
     deep_count = int(result["Strategy Setups"].astype(str).str.contains("Deep Value", regex=False).sum())
+    developing_count = int((result["Signal Status"] == "Developing").sum())
     candidate_count = int((result["System Category"] == "Research candidate — manual review").sum())
-    m1, m2, m3, m4, m5 = st.columns(5)
+    m1, m2, m3, m4, m5, m6 = st.columns(6)
     m1.metric("Companies analysed", total)
     m2.metric("Value Recovery", recovery_count)
     m3.metric("Long-term Pullback", pullback_count)
     m4.metric("Deep Value", deep_count)
-    m5.metric("Research candidates", candidate_count)
+    m5.metric("Developing", developing_count)
+    m6.metric("Research candidates", candidate_count)
 
     st.subheader("3. Screening results")
     preferred_columns = [
         "Company", "Yahoo Ticker", "Latest Price", "1D Change (%)",
         "Quality Score / 30", "Quality Data Coverage / 30", "PEG", "P/E", "Valuation Check",
-        "Monthly RSI (14)", "Weekly RSI (14)", "Weekly RSI Rising", "20 DMA", "50 DMA", "200 DMA",
-        "MA Alignment", "Bullish Weekly Candle", "Weekly Reversal Breakout", "Strategy Setups",
+        "Monthly RSI (14)", "Monthly RSI Status", "Last Completed Month",
+        "Weekly RSI (14)", "Weekly RSI Status", "Last Completed Week", "Weekly RSI Rising",
+        "20 DMA", "50 DMA", "200 DMA", "MA Alignment", "Bullish Weekly Candle",
+        "Weekly Reversal Breakout", "Strategy Setups", "Developing Setups", "Signal Status",
         "Optional Stage Context", "6M RS vs Nifty (%)", "System Category", "Data Status",
     ]
     display_columns = [col for col in preferred_columns if col in result.columns]
@@ -644,7 +714,9 @@ if "vbs_v3_result" in st.session_state:
             "around the 200-DMA; weekly RSI stabilising. Monthly RSI above 40 is supportive context, not a hard filter.\n\n"
             "**Deep Value:** 200-DMA > 50-DMA > 20-DMA; Monthly RSI 38–42; weekly RSI above 45 and rising; "
             "bullish weekly candle plus a close above the prior week's high. This is a higher-risk setup.\n\n"
-            "The 30-week Stage label is optional context only. These technical rules are screening definitions for this dashboard, "
+            "The 30-week Stage label is optional context only. RSI and weekly candle confirmation use completed periods: "
+            "the current calendar week and current calendar month are excluded. A Developing label means the core structure "
+            "is present but its final weekly confirmation is still missing. These are screening definitions for this dashboard, "
             "not a claim that they are the official rules of any third party."
         )
 
@@ -674,6 +746,8 @@ if "vbs_v3_result" in st.session_state:
     detected = st.session_state.get("vbs_v3_detected_cols", [])
     st.write("Fundamental fields detected: " + (", ".join(detected) if detected else "None recognised — check Screener CSV column headings."))
     st.warning(
+        "Version 3.2 uses completed weekly and monthly candles for RSI and weekly confirmation; daily moving averages use the latest available daily close. "
+        "Monthly/weekly RSI history status is shown where a newly listed stock lacks 15 completed periods. "
         "Quality Score retains six 5-point checks: ROCE, ROE, profit growth, sales growth, debt/equity and promoter holding. "
         "Missing values are shown through the coverage column and prevent a stock from becoming a research candidate. "
         "PEG is only a screening indicator, not intrinsic value. Reverse DCF, intrinsic value and margin of safety are not "
@@ -681,9 +755,9 @@ if "vbs_v3_result" in st.session_state:
     )
     export_bytes = result.to_csv(index=False).encode("utf-8-sig")
     st.download_button(
-        "Download VALUE BUY SYSTEM v3 results (CSV)",
+        "Download VALUE BUY SYSTEM v3.2 results (CSV)",
         data=export_bytes,
-        file_name="value_buy_system_v3_results.csv",
+        file_name="value_buy_system_v3_2_results.csv",
         mime="text/csv",
     )
     st.caption(f"Last generated: {datetime.now().strftime('%d %b %Y, %I:%M %p')} (app server time)")
